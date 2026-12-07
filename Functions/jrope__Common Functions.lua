@@ -256,6 +256,22 @@ function RequireSelectedTracks(msg)
   return count
 end
 
+-- Prompts for a folder. Uses the native picker from js_ReaScriptAPI if installed,
+-- otherwise falls back to a text input. Returns the path (no trailing slash) or nil if cancelled.
+-- Usage: local dir = BrowseForFolder("Select folder", last_dir)
+function BrowseForFolder(title, initial_dir)
+  local dir
+  if reaper.JS_Dialog_BrowseForFolder then
+    local retval, folder = reaper.JS_Dialog_BrowseForFolder(title, initial_dir or "")
+    if retval == 1 then dir = folder end
+  else
+    local ok, input = reaper.GetUserInputs(title, 1, "Folder path:,extrawidth=300", initial_dir or "")
+    if ok then dir = input end
+  end
+  if not dir or dir == "" then return nil end
+  return (dir:gsub("[/\\]+$", ""))
+end
+
 -- Returns a table keyed by track (MediaTrack*) -> ordered list of that track's
 -- currently selected items, in selection order.
 function GetSelectedItemsByTrack()
@@ -275,6 +291,70 @@ function SortItemsByPosition(items)
     return reaper.GetMediaItemInfo_Value(a, "D_POSITION") < reaper.GetMediaItemInfo_Value(b, "D_POSITION")
   end)
   return items
+end
+
+-- Source-time window (seconds) that the item actually plays of this take's source.
+-- Returns start, end, duration; start/end are 0,0 (whole source) if the window
+-- can't be determined sensibly. Suitable for reaper.CalculateNormalization().
+function GetTakeSourceWindow(item, take)
+  local src      = reaper.GetMediaItemTake_Source(take)
+  local item_len = reaper.GetMediaItemInfo_Value(item, "D_LENGTH")
+  local offs     = reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS")
+  local rate     = reaper.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE")
+  local src_len  = reaper.GetMediaSourceLength(src)
+
+  local s = math.max(0, offs)
+  local e = offs + item_len * rate
+  if src_len and src_len > 0 then e = math.min(e, src_len) end
+  if e <= s then return 0, 0, item_len end
+  return s, e, e - s
+end
+
+-- Groups the selected media items into "columns": clusters of items whose time extents
+-- overlap (across any tracks). tolerance (seconds) is added to the overlap test:
+-- 0 = touching/overlapping items group, positive bridges small gaps, negative requires real overlap.
+-- Returns an array (sorted by start time) of { items = {MediaItem...}, min_s = start, max_e = end }.
+function GetSelectedItemColumns(tolerance)
+  local sel = {}
+  for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+    sel[#sel + 1] = reaper.GetSelectedMediaItem(0, i)
+  end
+  return GetItemColumns(sel, tolerance)
+end
+
+-- Same as GetSelectedItemColumns, but for an arbitrary array of media items.
+function GetItemColumns(item_list, tolerance)
+  tolerance = tolerance or 0
+  local items = {}
+  for _, it in ipairs(item_list) do
+    local pos = reaper.GetMediaItemInfo_Value(it, "D_POSITION")
+    local len = reaper.GetMediaItemInfo_Value(it, "D_LENGTH")
+    items[#items + 1] = { item = it, s = pos, e = pos + len }
+  end
+  table.sort(items, function(a, b) return a.s < b.s end)
+
+  local columns, cur = {}, nil
+  for _, it in ipairs(items) do
+    if cur and it.s <= (cur.max_e + tolerance) then
+      cur.items[#cur.items + 1] = it.item
+      if it.e > cur.max_e then cur.max_e = it.e end
+    else
+      cur = { items = { it.item }, min_s = it.s, max_e = it.e }
+      columns[#columns + 1] = cur
+    end
+  end
+  return columns
+end
+
+-- Natural-order string comparison for table.sort: digit runs compare numerically,
+-- so "Take_2" < "Take_10". Case-insensitive.
+function NaturalLess(a, b)
+  local function pad(s)
+    return (s:lower():gsub("%d+", function(d) return string.rep("0", 12 - #d) .. d end))
+  end
+  local pa, pb = pad(a), pad(b)
+  if pa == pb then return a < b end
+  return pa < pb
 end
 
 -- Absolute folder nesting depth of a track: the running sum of I_FOLDERDEPTH deltas
@@ -333,6 +413,55 @@ end
 -- Item's explicitly-set custom color (raw int incl. the 0x1000000 "set" flag; 0 if none).
 function GetItemCustomColor(item)
   return reaper.GetMediaItemInfo_Value(item, "I_CUSTOMCOLOR")
+end
+
+-- Returns an item group ID not used by any item in the project (highest existing ID + 1).
+function GetNextFreeItemGroupID()
+  local max_id = 0
+  for i = 0, reaper.CountMediaItems(0) - 1 do
+    local id = reaper.GetMediaItemInfo_Value(reaper.GetMediaItem(0, i), "I_GROUPID")
+    if id > max_id then max_id = id end
+  end
+  return math.floor(max_id) + 1
+end
+
+-- Splits the selected media items by item group (I_GROUPID).
+-- Returns an array sorted by group ID of { id = group_id, items = {MediaItem...} };
+-- ungrouped items are collected under id 0.
+function GetSelectedItemsByGroup()
+  local by_id, groups = {}, {}
+  for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+    local item = reaper.GetSelectedMediaItem(0, i)
+    local id = math.floor(reaper.GetMediaItemInfo_Value(item, "I_GROUPID"))
+    if not by_id[id] then
+      by_id[id] = { id = id, items = {} }
+      groups[#groups + 1] = by_id[id]
+    end
+    table.insert(by_id[id].items, item)
+  end
+  table.sort(groups, function(a, b) return a.id < b.id end)
+  return groups
+end
+
+-- Returns a sorted list of unique timeline positions of all markers, region starts and region ends.
+function GetMarkerAndRegionBoundaries()
+  local positions, seen = {}, {}
+  local function add(pos)
+    if not seen[pos] then
+      seen[pos] = true
+      positions[#positions + 1] = pos
+    end
+  end
+  local i = 0
+  while true do
+    local retval, isrgn, pos, rgnend = reaper.EnumProjectMarkers(i)
+    if retval == 0 then break end
+    add(pos)
+    if isrgn then add(rgnend) end
+    i = i + 1
+  end
+  table.sort(positions)
+  return positions
 end
 
 
@@ -1082,3 +1211,68 @@ function AnalyzeAndSortItemsByPitch(items, opts, ascending)
 end
 
 
+
+
+--||||||||||||||||||||||||||||||||||||||||||||||||||||||||||--
+-- ------------------- gfx Text Helpers -------------------- --
+--||||||||||||||||||||||||||||||||||||||||||||||||||||||||||--
+
+-- Removes the last UTF-8 character from a string (safe for multi-byte glyphs).
+function TrimLastUTF8Char(s)
+  if s == "" then return s end
+  local ok, start = pcall(utf8.offset, s, -1)
+  if ok and start then return s:sub(1, start - 1) end
+  return s:sub(1, -2) -- invalid UTF-8: fall back to dropping one byte
+end
+
+-- Shortens s with a trailing ellipsis so it fits within maxw pixels in the
+-- current gfx font. Returns s unchanged if it already fits.
+function FitTextWithEllipsis(s, maxw)
+  if gfx.measurestr(s) <= maxw then return s end
+  local ell = "\u{2026}"
+  while s ~= "" and gfx.measurestr(s .. ell) > maxw do
+    s = TrimLastUTF8Char(s)
+  end
+  return s .. ell
+end
+
+-- Word-wraps text to maxw pixels using the CURRENT gfx font (call gfx.setfont first).
+-- Honours existing line breaks (\n or \r\n), keeps blank lines, and hard-breaks
+-- words that are wider than maxw on their own. Returns an array of lines.
+function WrapTextToWidth(text, maxw)
+  local lines = {}
+  if not text or text == "" or maxw <= 0 then return lines end
+  text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
+
+  for para in (text .. "\n"):gmatch("(.-)\n") do
+    if para:match("^%s*$") then
+      lines[#lines + 1] = ""
+    else
+      local cur = ""
+      for word in para:gmatch("%S+") do
+        local candidate = (cur == "") and word or (cur .. " " .. word)
+        if gfx.measurestr(candidate) <= maxw then
+          cur = candidate
+        else
+          if cur ~= "" then lines[#lines + 1] = cur end
+          -- hard-break a word that is too wide on its own
+          while gfx.measurestr(word) > maxw do
+            local piece = word
+            while piece ~= "" and gfx.measurestr(piece) > maxw do
+              piece = TrimLastUTF8Char(piece)
+            end
+            if piece == "" then break end -- maxw narrower than one glyph
+            lines[#lines + 1] = piece
+            word = word:sub(#piece + 1)
+          end
+          cur = word
+        end
+      end
+      if cur ~= "" then lines[#lines + 1] = cur end
+    end
+  end
+
+  -- drop trailing blank lines
+  while #lines > 0 and lines[#lines] == "" do lines[#lines] = nil end
+  return lines
+end
