@@ -1276,3 +1276,116 @@ function WrapTextToWidth(text, maxw)
   while #lines > 0 and lines[#lines] == "" do lines[#lines] = nil end
   return lines
 end
+
+
+--||||||||||||||||||||||||||||||||||||||||||||||||||||||||||--
+-- ------------- Files, Folders and Media ------------------ --
+--||||||||||||||||||||||||||||||||||||||||||||||||||||||||||--
+
+-- winget commands offered when a program can't be found (Windows).
+EXE_INSTALL_COMMANDS = EXE_INSTALL_COMMANDS or {
+  ffmpeg  = "winget install --id Gyan.FFmpeg -e",
+  ffprobe = "winget install --id Gyan.FFmpeg -e",
+}
+
+-- A program installed by winget, found without relying on PATH:
+-- %LOCALAPPDATA%\Microsoft\WinGet\Links\<exe>.exe, else <exe>.exe in a
+-- package folder, its "bin", or one folder down (e.g. ffmpeg-7.1-full_build\bin).
+function FindWingetExe(exe_name)
+  local la = os.getenv("LOCALAPPDATA")
+  if not la then return nil end
+  local exe = exe_name .. ".exe"
+  local root = la .. "\\Microsoft\\WinGet"
+  local link = root .. "\\Links\\" .. exe
+  if reaper.file_exists(link) then return link end
+  local function subdirs(dir)
+    local t = {}
+    reaper.EnumerateSubdirectories(dir, -1)   -- clear REAPER's cached listing
+    local i = 0
+    while true do
+      local d = reaper.EnumerateSubdirectories(dir, i)
+      if not d then break end
+      t[#t + 1] = dir .. "\\" .. d
+      i = i + 1
+    end
+    return t
+  end
+  for _, pkg in ipairs(subdirs(root .. "\\Packages")) do
+    for _, dir in ipairs({ pkg, pkg .. "\\bin" }) do
+      if reaper.file_exists(dir .. "\\" .. exe) then return dir .. "\\" .. exe end
+    end
+    for _, sub in ipairs(subdirs(pkg)) do
+      for _, dir in ipairs({ sub, sub .. "\\bin" }) do
+        if reaper.file_exists(dir .. "\\" .. exe) then return dir .. "\\" .. exe end
+      end
+    end
+  end
+  return nil
+end
+
+-- Finds an external command-line tool and remembers where it is.
+-- Order: path saved in ExtState -> the system PATH -> winget's install folders
+-- (Windows) -> an offer of the winget install command (Windows, see
+-- EXE_INSTALL_COMMANDS) -> a file dialog (unless
+-- prompt_if_missing is false). Whatever resolves is saved for next time.
+--   section, key  ExtState location for the remembered path
+--   exe_name      bare program name, e.g. "ffmpeg" (".exe" is added on Windows)
+--   title         dialog title used if the user has to locate it
+function GetExternalExePath(section, key, exe_name, title, prompt_if_missing)
+  local saved = reaper.GetExtState(section, key)
+  if saved ~= "" and reaper.file_exists(saved) then return saved end
+
+  local win = (reaper.GetOS() or ""):find("Win") ~= nil
+  local probe = win and ('cmd.exe /C where ' .. exe_name)
+                     or ('/bin/sh -c "command -v ' .. exe_name .. '"')
+  local out = reaper.ExecProcess(probe, 5000) or ""
+  -- ExecProcess prefixes the output with the exit code on its own line; that
+  -- line is never an existing file, so the file_exists test skips it.
+  for line in out:gmatch("[^\r\n]+") do
+    local candidate = line:match("^%s*(.-)%s*$")
+    if candidate ~= "" and reaper.file_exists(candidate) then
+      reaper.SetExtState(section, key, candidate, true)
+      return candidate
+    end
+  end
+
+  -- Installed with winget since REAPER started: PATH inside REAPER is stale
+  -- until a restart, so look in winget's own folders.
+  if win then
+    local found = FindWingetExe(exe_name)
+    if found then
+      reaper.SetExtState(section, key, found, true)
+      return found
+    end
+  end
+
+  if prompt_if_missing == false then return nil end
+  local install = win and EXE_INSTALL_COMMANDS[exe_name]
+  if install then
+    local rv = reaper.ShowMessageBox(exe_name .. " could not be found.\n\n" ..
+      "To install it, run this in a terminal (PowerShell or Command Prompt):\n\n    " .. install .. "\n\n" ..
+      "Yes: copy that command to the clipboard (then run it, and try again - no restart needed).\n" ..
+      "No: locate the " .. exe_name .. " program yourself.\n" ..
+      "Cancel: do neither.", title or ("Locate " .. exe_name), 3)
+    if rv == 6 then
+      if reaper.CF_SetClipboard then
+        reaper.CF_SetClipboard(install)
+      else
+        reaper.ShowMessageBox("Copying needs the SWS extension. The command is:\n\n" .. install,
+          title or ("Locate " .. exe_name), 0)
+      end
+      return nil
+    elseif rv ~= 7 then
+      return nil
+    end
+  else
+    reaper.ShowMessageBox(exe_name .. " could not be found on the system PATH.\n\n" ..
+      "Locate the " .. exe_name .. " program yourself on the next screen.\n" ..
+      "The path will be remembered.", title or ("Locate " .. exe_name), 0)
+  end
+  local ok, path = reaper.GetUserFileNameForRead("", title or ("Locate " .. exe_name),
+    win and (exe_name .. ".exe") or "")
+  if not ok or not path or path == "" then return nil end
+  reaper.SetExtState(section, key, path, true)
+  return path
+end
