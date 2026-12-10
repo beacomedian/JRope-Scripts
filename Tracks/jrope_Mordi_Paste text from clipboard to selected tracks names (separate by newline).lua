@@ -2,7 +2,7 @@
 
 -- * Name: Paste text from clipboard to selected tracks names (separate by newline)
 -- * Author: Mordi
--- * Version: 1.0
+-- * Version: 1.1
 -- * Changelog: Initial release.
 -- * Link: https://i.imgur.com/SZqNCDZ.gif
 -- * About:
