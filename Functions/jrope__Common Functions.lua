@@ -1282,6 +1282,134 @@ end
 -- ------------- Files, Folders and Media ------------------ --
 --||||||||||||||||||||||||||||||||||||||||||||||||||||||||||--
 
+-- Every file name (not path) directly inside 'dir', using REAPER's own
+-- cross-platform enumerator. A while loop avoids the empty-folder edge case of
+-- the repeat/until idiom.
+function ListFiles(dir)
+  local files, i = {}, 0
+  while true do
+    local f = reaper.EnumerateFiles(dir, i)
+    if not f or f == "" then break end
+    files[#files + 1] = f
+    i = i + 1
+  end
+  return files
+end
+
+-- Every subfolder name (one level) directly inside 'dir'.
+function ListSubdirs(dir)
+  local dirs, i = {}, 0
+  while true do
+    local d = reaper.EnumerateSubdirectories(dir, i)
+    if not d or d == "" then break end
+    dirs[#dirs + 1] = d
+    i = i + 1
+  end
+  return dirs
+end
+
+-- Any path (absolute or relative, either separator) reduced to its last component.
+function Basename(path)
+  return path:match("[^/\\]+$") or path
+end
+
+-- Does a folder exist? reaper.file_exists only ever reports regular files, so
+-- look for the folder among its parent's subfolders instead. Case-insensitive on
+-- Windows. A bare drive root ("Q:\") has no parent to search, so it is probed by
+-- enumerating it directly.
+function DirExists(path)
+  path = path:gsub("[\\/]+$", "")
+  if path:match("^%a:$") then
+    return reaper.EnumerateFiles(path .. "\\", 0) ~= nil
+        or reaper.EnumerateSubdirectories(path .. "\\", 0) ~= nil
+  end
+  local parent, leaf = path:match("^(.*)[\\/]([^\\/]+)$")
+  if not parent or not leaf then return false end
+  if parent == "" then parent = "/" end
+
+  local win = (reaper.GetOS() or ""):find("Win") ~= nil
+  local target = win and leaf:lower() or leaf
+  local i = 0
+  while true do
+    local sub = reaper.EnumerateSubdirectories(parent, i)
+    if not sub then break end
+    if (win and sub:lower() or sub) == target then return true end
+    i = i + 1
+  end
+  return false
+end
+
+-- Reads the header of a RIFF, RF64 or BW64 WAVE file without touching the audio.
+-- Returns a table, or nil plus a reason:
+--   kind         "int" | "float" | "other"  (EXTENSIBLE files report their subformat)
+--   tag          format tag (1 PCM, 3 IEEE float, or the EXTENSIBLE subformat)
+--   channels, srate, bits, block_align
+--   data_offset  byte offset of the first sample frame
+--   frames       sample frames in the data chunk
+--   duration     seconds
+--   time_reference  BWF timestamp in samples since midnight (nil if no bext chunk)
+-- A data chunk that runs past the end of the file (an unfinalised recording) is
+-- clamped to what is actually on disk.
+function ReadWavInfo(path)
+  local f = io.open(path, "rb")
+  if not f then return nil, "cannot open file" end
+
+  local hdr = f:read(12)
+  if not hdr or #hdr < 12 then f:close(); return nil, "file too short" end
+  local riff, wave = hdr:sub(1, 4), hdr:sub(9, 12)
+  if (riff ~= "RIFF" and riff ~= "RF64" and riff ~= "BW64") or wave ~= "WAVE" then
+    f:close(); return nil, "not a WAVE file"
+  end
+
+  local file_size = f:seek("end")
+  f:seek("set", 12)
+  local info = { container = riff }
+  local ds64_data_size
+
+  while true do
+    local chunk = f:read(8)
+    if not chunk or #chunk < 8 then break end
+    local id = chunk:sub(1, 4)
+    local size = string.unpack("<I4", chunk, 5)
+    local body = f:seek()
+
+    if id == "ds64" then
+      local b = f:read(math.min(size, 24))
+      if b and #b >= 16 then ds64_data_size = string.unpack("<I8", b, 9) end
+    elseif id == "fmt " then
+      local b = f:read(math.min(size, 40))
+      if not b or #b < 16 then f:close(); return nil, "bad fmt chunk" end
+      local tag, ch, sr, _, ba, bits = string.unpack("<I2I2I4I4I2I2", b)
+      if tag == 0xFFFE and #b >= 26 then
+        tag = string.unpack("<I2", b, 25)   -- first two bytes of the subformat GUID
+      end
+      info.tag, info.channels, info.srate = tag, ch, sr
+      info.block_align, info.bits = ba, bits
+      info.kind = (tag == 1 and "int") or (tag == 3 and "float") or "other"
+    elseif id == "bext" then
+      -- BWF TimeReference (samples since midnight) sits at byte 338 of the chunk.
+      local b = f:read(math.min(size, 346))
+      if b and #b >= 346 then info.time_reference = string.unpack("<I8", b, 339) end
+    elseif id == "data" then
+      local dsize = size
+      if riff ~= "RIFF" and size == 0xFFFFFFFF and ds64_data_size then dsize = ds64_data_size end
+      if dsize == 0 or body + dsize > file_size then dsize = file_size - body end
+      info.data_offset, info.data_bytes = body, dsize
+      break
+    end
+
+    f:seek("set", body + size + (size % 2))
+  end
+  f:close()
+
+  if not info.tag then return nil, "no fmt chunk" end
+  if not info.data_offset then return nil, "no data chunk" end
+  if info.block_align == 0 or info.srate == 0 then return nil, "invalid fmt values" end
+  info.frames = info.data_bytes // info.block_align
+  info.duration = info.frames / info.srate
+  return info
+end
+
 -- winget commands offered when a program can't be found (Windows).
 EXE_INSTALL_COMMANDS = EXE_INSTALL_COMMANDS or {
   ffmpeg  = "winget install --id Gyan.FFmpeg -e",
@@ -1388,4 +1516,91 @@ function GetExternalExePath(section, key, exe_name, title, prompt_if_missing)
   if not ok or not path or path == "" then return nil end
   reaper.SetExtState(section, key, path, true)
   return path
+end
+
+-- ISO 8601 date-times in UTC <-> seconds since 1970 (UTC), without os.time's
+-- local-time conversion. Accepts "2021-11-16T06:36:10.000000Z", a space instead
+-- of "T", an optional fraction, and "Z", "+hh:mm" or no zone (taken as UTC).
+-- Returns nil for anything else.
+local function DaysFromCivil(y, m, d)
+  y = (m <= 2) and (y - 1) or y
+  local era = (y >= 0 and y or y - 399) // 400
+  local yoe = y - era * 400
+  local doy = (153 * (m + (m > 2 and -3 or 9)) + 2) // 5 + d - 1
+  local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+  return era * 146097 + doe - 719468
+end
+
+function IsoUtcToEpoch(s)
+  if type(s) ~= "string" then return nil end
+  local y, mo, d, h, mi, sec, rest = s:match("^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.-)%s*$")
+  if not y then return nil end
+  local frac, zone = rest:match("^(%.?%d*)(.*)$")
+  local t = DaysFromCivil(tonumber(y), tonumber(mo), tonumber(d)) * 86400
+    + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(sec)
+  if frac and #frac > 1 then t = t + tonumber("0" .. frac) end
+  if zone and zone ~= "" and zone ~= "Z" then
+    local sign, zh, zm = zone:match("^([%+%-])(%d%d):?(%d%d)$")
+    if not sign then return nil end
+    local off = tonumber(zh) * 3600 + tonumber(zm) * 60
+    t = (sign == "+") and (t - off) or (t + off)
+  end
+  return t
+end
+
+function EpochToIsoUtc(t)
+  local whole = math.floor(t)
+  local micro = math.floor((t - whole) * 1e6 + 0.5)
+  if micro >= 1000000 then whole, micro = whole + 1, micro - 1000000 end
+  local days, secs = whole // 86400, whole % 86400
+  -- civil_from_days
+  local z = days + 719468
+  local era = (z >= 0 and z or z - 146096) // 146097
+  local doe = z - era * 146097
+  local yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+  local y = yoe + era * 400
+  local doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+  local mp = (5 * doy + 2) // 153
+  local d = doy - (153 * mp + 2) // 5 + 1
+  local m = mp + (mp < 10 and 3 or -9)
+  if m <= 2 then y = y + 1 end
+  return ("%04d-%02d-%02dT%02d:%02d:%02d.%06dZ"):format(y, m, d, secs // 3600, (secs % 3600) // 60, secs % 60, micro)
+end
+
+-- Base64 (standard alphabet, '=' padding), e.g. for plugin state in .rpp files.
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_INDEX = {}
+for i = 1, #B64_CHARS do B64_INDEX[B64_CHARS:byte(i)] = i - 1 end
+
+-- Decode base64 text to bytes. Whitespace and anything after '=' are ignored.
+function Base64Decode(s)
+  local out, bits, n = {}, 0, 0
+  for i = 1, #s do
+    local c = s:byte(i)
+    if c == 61 then break end            -- '='
+    local v = B64_INDEX[c]
+    if v then
+      bits = ((bits << 6) | v) & 0xFFFFFF
+      n = n + 6
+      if n >= 8 then
+        n = n - 8
+        out[#out + 1] = string.char((bits >> n) & 0xFF)
+      end
+    end
+  end
+  return table.concat(out)
+end
+
+-- Encode bytes as base64 text, with '=' padding.
+function Base64Encode(s)
+  local out = {}
+  for i = 1, #s, 3 do
+    local a, b, c = s:byte(i, i + 2)
+    local v = (a << 16) | ((b or 0) << 8) | (c or 0)
+    out[#out + 1] = B64_CHARS:sub((v >> 18) + 1, (v >> 18) + 1)
+    out[#out + 1] = B64_CHARS:sub(((v >> 12) & 63) + 1, ((v >> 12) & 63) + 1)
+    out[#out + 1] = b and B64_CHARS:sub(((v >> 6) & 63) + 1, ((v >> 6) & 63) + 1) or "="
+    out[#out + 1] = c and B64_CHARS:sub((v & 63) + 1, (v & 63) + 1) or "="
+  end
+  return table.concat(out)
 end
