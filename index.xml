@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="JRope Scripts" commit="80bd78abde6784f0fb556c5b959e71abcca6db45">
+<index version="1" name="JRope Scripts" commit="ada05434c5d468e7fefa571cc04ce574e197e6a9">
   <category name="Functions">
     <reapack name="jrope__Common Functions.lua" type="script" desc="Jrope Common Functions">
       <metadata>
@@ -36,6 +36,9 @@
       </version>
       <version name="1.6" author="Jesse Rope" time="2026-06-30T23:51:26Z">
         <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/661b2a2e19d51e374af178f7c6a5823eb91b562d/FX/jrope_FX%20List.lua</source>
+      </version>
+      <version name="1.9" author="Jesse Rope" time="2026-12-07T18:46:44Z">
+        <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/9c1ade6a2dfcf258f34ef7c8c721d9c07b596db0/FX/jrope_FX%20List.lua</source>
       </version>
     </reapack>
     <reapack name="jrope_Move Item FX from Selected Items to their Track.lua" type="script" desc="Move Item FX from Selected Items to their Track">
@@ -482,6 +485,9 @@ v.1.1 JRope Modification
       <version name="1.0" author="Jesse Rope" time="2026-09-21T20:12:53Z">
         <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/80bd78abde6784f0fb556c5b959e71abcca6db45/Tracks/jrope_Pro%20Tools%20X-Or%20Solo.lua</source>
       </version>
+      <version name="1.1" author="Jesse Rope" time="2026-12-10T02:38:39Z">
+        <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/82ca14e0ee58a1659abc031bf886fa5d59c4db81/Tracks/jrope_Pro%20Tools%20X-Or%20Solo.lua</source>
+      </version>
     </reapack>
     <reapack name="jrope_Select First Track Visible in TCP.lua" type="script" desc="Select First Track Visible in TCP">
       <metadata>
@@ -584,6 +590,14 @@ v.1.1 JRope Modification
         <changelog><![CDATA[7/30/24 Creating the script
 2/28/25 Modified to toggle playback speed if already playing]]></changelog>
         <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/1283e053ce853fa9f4a48179fec2e79e9f5a7c44/Various/jrope_Play%20Toggle%20Half%20Speed.lua</source>
+      </version>
+    </reapack>
+    <reapack name="jrope_Project Archiver.lua" type="script" desc="JROPE - Project Archiver (GUI)">
+      <metadata>
+        <link rel="website">https://www.jesserope.com</link>
+      </metadata>
+      <version name="0.5" author="Jesse Rope" time="2026-12-10T02:38:17Z">
+        <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/ff6354475673c0577748cc6f2fad20e216c4b76f/Various/jrope_Project%20Archiver.lua</source>
       </version>
     </reapack>
   </category>
