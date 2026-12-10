@@ -1,5 +1,4 @@
 --[[
- * noindex - REMOVE TO PUBLISH TO REAPACK
  * Name: JROPE - Project Archiver (GUI)
  * Author: Jesse Rope
  * AI: Claude Opus 5.5
