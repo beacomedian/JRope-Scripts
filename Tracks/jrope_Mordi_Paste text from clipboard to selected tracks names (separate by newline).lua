@@ -1,16 +1,16 @@
--- jrope: I've not touched this script aside from modifying the header for Reapack, all credit to Mordi, only including in my repo because I use it in conjunction with my script 'Copy selected track names to clipboard'
-
--- * Name: Paste text from clipboard to selected tracks names (separate by newline)
--- * Author: Mordi
--- * Version: 1.1
--- * Changelog: Initial release.
--- * Link: https://i.imgur.com/SZqNCDZ.gif
--- * About:
+-- @description Paste text from clipboard to selected tracks names (separate by newline)
+-- @author Mordi
+-- @version 1.1
+-- @changelog Initial release.
+-- @screenshot https://i.imgur.com/SZqNCDZ.gif
+-- @about
 --   # Paste text from clipboard to selected tracks names (separate by newline)
 --
 --   Made for copying an asset list from Google Docs into Reaper. Each line is copied to each selected track.
 --
 --   Should work in any OS, but only tested on Windows. There are differences in how an OS stores linebreaks in strings.
+
+-- jrope: I've not touched this script aside from modifying the header for Reapack, all credit to Mordi, only including in my repo because I use it in conjunction with my script 'Copy selected track names to clipboard'
 
 SCRIPT_NAME = "Paste text from clipboard to selected tracks names"
 
