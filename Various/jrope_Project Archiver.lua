@@ -13,6 +13,7 @@
     # Archive several REAPER sessions that share the same source recordings.
     # Like "Save As > copy media, convert, trim with handles", but MORE.
  * Changelog:
+    # 0.6 - will now discard and trim reversed, warped, pitched, and loop sections. optionally drops unused takes
     # 0.5 - Initial Alpha release for external testing
  * To Do:
     # Optional REAPER-render encoder so ffmpeg isn't required.
