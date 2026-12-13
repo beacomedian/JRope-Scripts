@@ -1,6 +1,7 @@
 --[[
  * Name: Rip and Gather Markers and Regions GUI
  * Author: Jesse Rope
+ * AI: Claude Opus 4.8 High
  * Repository: github.com/beacomedian/JRope-Scripts
  * Licence: GPL v3
  * REAPER: 7.4
