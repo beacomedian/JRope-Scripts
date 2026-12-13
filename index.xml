@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="JRope Scripts" commit="ada05434c5d468e7fefa571cc04ce574e197e6a9">
+<index version="1" name="JRope Scripts" commit="8afb9213b059c9ac3f3ede4b3c221edbccd3597a">
   <category name="Functions">
     <reapack name="jrope__Common Functions.lua" type="script" desc="Jrope Common Functions">
       <metadata>
@@ -476,6 +476,24 @@ v.1.1 JRope Modification
       </metadata>
       <version name="1.0" author="Jesse Rope" time="2026-05-23T00:06:50Z">
         <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/3d4a48f60b92fec8f7c2e739510d5900360606e5/Tracks/jrope_Hide%20Muted%20tracks%20in%20selected%20tracks.lua</source>
+      </version>
+    </reapack>
+    <reapack name="jrope_Mordi_Paste text from clipboard to selected tracks names (separate by newline).lua" type="script" desc="Paste text from clipboard to selected tracks names (separate by newline)">
+      <metadata>
+        <description><![CDATA[{\rtf1\ansi\deff0{\fonttbl{\f0 \fswiss Helvetica;}{\f1 \fmodern Courier;}}
+{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
+\widowctrl\hyphauto
+
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 Paste text from clipboard to selected tracks names (separate by newline)\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Made for copying an asset list from Google Docs into Reaper. Each line is copied to each selected track.\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Should work in any OS, but only tested on Windows. There are differences in how an OS stores linebreaks in strings.\par}
+}
+]]></description>
+        <link rel="screenshot">https://i.imgur.com/SZqNCDZ.gif</link>
+      </metadata>
+      <version name="1.1" author="Mordi" time="2026-12-10T03:36:42Z">
+        <changelog><![CDATA[Initial release.]]></changelog>
+        <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/abc1acf6775bac350a76964e9f218d1a80cf3a7c/Tracks/jrope_Mordi_Paste%20text%20from%20clipboard%20to%20selected%20tracks%20names%20(separate%20by%20newline).lua</source>
       </version>
     </reapack>
     <reapack name="jrope_Pro Tools X-Or Solo.lua" type="script" desc="Pro Tools X-Or Solo">
