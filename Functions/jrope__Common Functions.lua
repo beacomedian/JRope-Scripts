@@ -1518,6 +1518,35 @@ function GetExternalExePath(section, key, exe_name, title, prompt_if_missing)
   return path
 end
 
+-- The number of physical CPU cores (not hyper-threads), summed over all CPUs.
+-- Asked of the system once (about a second on Windows), then remembered in
+-- ExtState. Falls back to the logical processor count, then 1.
+function GetCPUCoreCount()
+  local section, key = "jrope_System", "cpu_cores"
+  local saved = tonumber(reaper.GetExtState(section, key))
+  if saved and saved >= 1 then return math.floor(saved) end
+
+  local os_name = reaper.GetOS() or ""
+  local cmd
+  if os_name:find("Win") then
+    cmd = 'powershell.exe -NoProfile -NonInteractive -Command ' ..
+          '"(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum"'
+  elseif os_name:find("OSX") or os_name:find("macOS") then
+    cmd = "/usr/sbin/sysctl -n hw.physicalcpu"
+  else
+    cmd = "/bin/sh -c \"lscpu -p=Core,Socket 2>/dev/null | grep -v '^#' | sort -u | wc -l\""
+  end
+  -- ExecProcess puts the exit code on the first line, then the output.
+  local out = reaper.ExecProcess(cmd, 15000) or ""
+  local code, n = out:match("^(%-?%d+)\r?\n%s*(%d+)")
+  n = (code == "0") and tonumber(n) or nil
+  if n and n >= 1 then
+    reaper.SetExtState(section, key, tostring(n), true)
+    return n
+  end
+  return tonumber(os.getenv("NUMBER_OF_PROCESSORS") or "") or 1
+end
+
 -- ISO 8601 date-times in UTC <-> seconds since 1970 (UTC), without os.time's
 -- local-time conversion. Accepts "2021-11-16T06:36:10.000000Z", a space instead
 -- of "T", an optional fraction, and "Z", "+hh:mm" or no zone (taken as UTC).

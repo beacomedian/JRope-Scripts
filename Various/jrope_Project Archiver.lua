@@ -11,40 +11,7 @@
  * Link: https://www.jesserope.com
  * About:
     # Archive several REAPER sessions that share the same source recordings.
-    # Like "Save As > copy media, convert, trim with handles", but for every
-    # session in a folder at once: a source used by several sessions keeps every
-    # part any of them plays. Unused stretches are dropped, the rest is written as
-    # lossless FLAC (16/24-bit) or WavPack (32-bit float / 32-bit int), and each
-    # take's offset, stretch markers and take markers are moved so playback is
-    # unchanged. The original folder is never modified.
-    # Offline media (a saved path that no longer exists) is relinked by file name
-    # when exactly one file in the source folder has that name, and flagged
-    # either way. Best practice: relink everything inside each session first.
-    # Samples loaded in ReaSamplOmatic5000 are archived whole (never trimmed) and
-    # the paths inside each RS5K are rewritten to the archived files, relative to
-    # the session so the archive can be moved.
-    # Media outside the source folder is left in place by default (the archived
-    # sessions point at it with absolute paths); an option archives it too.
-    # Subprojects the sessions use are followed at any depth and archived as
-    # sessions, selected or not, each with the render (.rpp-PROX) REAPER plays
-    # in the parent. Renders of subprojects nothing uses are left out.
-    # MP4/MOV video is trimmed the same way without re-encoding: its video and sound
-    # are copied, so each piece starts on the keyframe before its handle, and every
-    # packet is checked against the original. Optionally it is re-encoded (H.264),
-    # which is smaller but not lossless. Archived media keeps its original's
-    # created and modified dates; a trimmed video piece is dated (inside the file
-    # and on disk) to when its first frame was recorded.
-    # Optional (off by default, not lossless): 32-bit float whose kept parts never
-    # go above 0 dBFS is saved as 24-bit FLAC instead of WavPack float. Float with
-    # louder peaks stays float; float that already fits 24 bits is kept exact.
-    # Poly WAVs (on by default): each trimmed piece keeps only the channels its
-    # takes play, when they all pick a mono channel or stereo pair, and each
-    # take's channel mode is renumbered to match. A piece any take plays in
-    # normal mode, mono downmix or reverse stereo keeps every channel.
-    # If a source fails to convert or verify, the report says which step failed
-    # and what ffmpeg said. The sources that did convert are kept: press Compact
-    # again with the same destination and only the rest is converted.
-    # Needs ReaImGui and ffmpeg (found on PATH or located once and remembered).
+    # Like "Save As > copy media, convert, trim with handles", but MORE.
  * Changelog:
     # 0.5 - Initial Alpha release for external testing
  * To Do:
@@ -70,9 +37,23 @@ ENABLE_DEBUG_LOG = false
 -- Starting values for the options in the window (each is editable there and
 -- remembered between launches).
 local DEFAULT_HANDLE_SEC     = 2.0   -- audio kept either side of every used region
+-- The smallest handle allowed. REAPER reads a little outside a take: when a
+-- resampled item starts part-way between two project samples it reads just
+-- before the take's offset, and pitch-preserving stretch reads ahead past
+-- both edges. With no handle those samples are missing and the archive stops
+-- nulling (a whole item, with pitch preservation). Renders measured 0.01 s
+-- -> -67 dB, 0.05 s -> -139 dB, 0.1 s -> identical.
+local MIN_HANDLE_SEC         = 0.1
 local DEFAULT_MERGE_GAP_SEC  = 10.0  -- used regions closer than this share one file
 local DEFAULT_WHOLE_PCT      = 90    -- keep the whole file if trimming would save less than this
-local DEFAULT_PARALLEL_JOBS  = 2     -- ffmpeg processes at once (disk-bound; 2 is plenty)
+-- ffmpeg processes at once. The slider goes up to the CPU's core count. On a
+-- spinning disk or a network drive 2 is about the most that helps (more readers
+-- make the disk seek); on an SSD the CPU is the limit.
+local DEFAULT_PARALLEL_JOBS  = 2
+-- Re-encoded videos at once, within the setting above: a CPU encoder (x264/x265)
+-- already uses every core, a GPU encoder barely uses the CPU. Trimmed (copied)
+-- video and audio aren't limited by this.
+local VIDEO_ENCODES_AT_ONCE  = { cpu = 1, gpu = 2 }
 local DEFAULT_VERIFY         = true  -- decode every output and compare it with the original
 local DEFAULT_COPY_OTHER     = true  -- also copy unreferenced non-audio files (docs, photos)
 local DEFAULT_INCLUDE_EXTERNAL = false -- archive media that lives outside the source folder
@@ -89,6 +70,10 @@ local DEFAULT_FLOAT_TO_24    = false
 -- take plays in normal mode (all channels), mono downmix or reverse stereo keeps
 -- every channel; other pieces of the same file still drop theirs.
 local DEFAULT_DROP_CHANNELS  = true
+-- In an item with several takes, keep only the active one (like REAPER's "Take:
+-- Crop to active take in items"). Media only an inactive take uses isn't
+-- archived. Items set to play all takes keep them all.
+local DEFAULT_DISCARD_INACTIVE_TAKES = false
 -- Trim MP4/MOV video to the parts the sessions use, like the audio. The video
 -- and its sound are copied, not re-encoded, so a cut can only start on a
 -- keyframe: each piece starts at the keyframe before its handle.
@@ -178,7 +163,7 @@ local CATEGORY_ROWS = {
     { key = "video",      label = "Video used by sessions",    how = "copied as-is (already compressed)" },
     { key = "image",      label = "Images used by sessions",   how = "copied as-is (already compressed)" },
     { key = "audio_comp", label = "Compressed audio used by sessions", how = "copied as-is (already compressed)" },
-    { key = "audio_raw",  label = "Audio that can't be converted", how = "copied as-is - see Details for why" },
+    { key = "audio_raw",  label = "Audio that can't be converted", how = "copied as-is - see Details" },
     -- Only subprojects that couldn't be read land here; the rest are archived as sessions.
     { key = "subproject", label = "Unreadable subprojects",
       how = "copied as-is - couldn't be read, so the media inside isn't archived (see Warnings)" },
@@ -478,7 +463,56 @@ local function encodeRS5K(inst, newPaths)
     return out
 end
 
-local function parseSession(sess)
+-- Which lines to drop so an item keeps only its active take, the way REAPER's
+-- "Take: Crop to active take in items" writes it (checked in REAPER 7). An
+-- item's own lines come first; its first take starts at its NAME line and each
+-- later take at its TAKE line ("TAKE SEL" marks the active one; none means the
+-- first). The first take's VOLPAN holds the item volume as well as the take's
+-- pan and volume ("VOLPAN itemvol pan vol law"); a later take has "TAKEVOLPAN
+-- pan vol law". So when a later take becomes the only one, its TAKE line goes
+-- and its TAKEVOLPAN becomes a VOLPAN that keeps the item volume.
+-- Returns nil (keep every take) for an item with one take, one that plays all
+-- takes, or anything not laid out as expected.
+local function planCropToActive(item, lines)
+    local tks = item.takes
+    if #tks < 2 or item.alltakes or not item.end_line then return nil end
+    local active
+    for k, tk in ipairs(tks) do
+        if not tk.start_line then return nil end
+        if k > 1 then
+            for flag in (tk.take_flags or ""):gmatch("%S+") do
+                if flag ~= "SEL" then return nil end   -- a TAKE flag REAPER isn't known to write
+            end
+            if tk.sel then
+                if active then return nil end
+                active = k
+            end
+        end
+    end
+    active = active or 1
+    local plan = { drop = {}, set = {}, dropped = {}, kept = tks[active] }
+    for k, tk in ipairs(tks) do
+        if k ~= active then plan.dropped[#plan.dropped + 1] = tk end
+    end
+    if active == 1 then
+        plan.drop[1] = { tks[2].start_line, item.end_line - 1 }
+    else
+        local first, tk = tks[1], tks[active]
+        if not first.volpan_line or not tk.takevolpan_line then return nil end
+        local itemVol = lines[first.volpan_line]:match("^%s*VOLPAN%s+(%S+)")
+        local indent, rest = lines[tk.takevolpan_line]:match("^(%s*)TAKEVOLPAN%s+(.-)%s*$")
+        if not itemVol or not rest or rest == "" then return nil end
+        plan.set[tk.takevolpan_line] = indent .. "VOLPAN " .. itemVol .. " " .. rest
+        plan.drop[1] = { first.start_line, tk.start_line }          -- through the active take's TAKE line
+        if tks[active + 1] then plan.drop[2] = { tks[active + 1].start_line, item.end_line - 1 } end
+    end
+    return plan
+end
+
+-- opts.discard_inactive: plan to keep only each item's active take (see
+-- planCropToActive). The media, subprojects and RS5K instances inside the
+-- dropped takes are left out of what the session uses.
+local function parseSession(sess, opts)
     local content = readFile(sess.path)
     if not content then return nil, "cannot read file" end
     local lines, eol, trailing = splitLines(content)
@@ -488,6 +522,7 @@ local function parseSession(sess)
     local record_path
     local item, take
     local trackName
+    local crops = {}
 
     local function newTake()
         take = { item = item, soffs = 0, rate = 1, sm_lines = {}, tkm_lines = {} }
@@ -499,7 +534,14 @@ local function parseSession(sess)
         if t:sub(1, 1) == "<" then
             local name, rest = t:match("^<(%S+)%s*(.*)$")
             local e = { name = name or "", line = i }
-            if name == "SOURCE" then e.stype = ((rest or ""):match("^(%S+)") or ""):upper() end
+            if name == "SOURCE" then
+                e.stype = ((rest or ""):match("^(%S+)") or ""):upper()
+                if e.stype == "SECTION" then e.sec = {} end   -- MODE, STARTPOS, LENGTH, OVERLAP (below)
+            end
+            if name == "NAME" and item and take and not take.start_line
+                and stack[#stack] and stack[#stack].name == "ITEM" then
+                take.start_line = i                   -- a multi-line take name starts the first take
+            end
             if name == "ITEM" then
                 item = { line = i, length = 0, loop = false, takes = {} }
                 newTake()
@@ -529,6 +571,11 @@ local function parseSession(sess)
                 end
             end
             if e and e.name == "ITEM" and item then
+                item.end_line = i
+                if opts and opts.discard_inactive then
+                    local plan = planCropToActive(item, lines)
+                    if plan then crops[#crops + 1] = plan end
+                end
                 for _, tk in ipairs(item.takes) do
                     tk.length, tk.loop = item.length, item.loop
                     takes[#takes + 1] = tk
@@ -547,10 +594,19 @@ local function parseSession(sess)
                     item.length = tonumber(val:match("^(%S+)")) or 0
                 elseif key == "LOOP" then
                     item.loop = val:match("^(%S+)") ~= "0"
+                elseif key == "ALLTAKES" then
+                    item.alltakes = val:match("^(%S+)") ~= "0"
                 elseif key == "TAKE" then
                     newTake()
+                    take.start_line, take.take_flags = i, val
+                    take.sel = (" " .. val .. " "):find(" SEL ", 1, true) ~= nil
                 elseif key == "NAME" then
                     take.name_line = i
+                    take.start_line = take.start_line or i     -- the first take starts at its NAME
+                elseif key == "VOLPAN" then
+                    take.volpan_line = i
+                elseif key == "TAKEVOLPAN" then
+                    take.takevolpan_line = i
                 elseif key == "CHANMODE" then
                     take.chanmode = tonumber(val:match("^(%S+)"))
                     take.chanmode_line = i
@@ -566,6 +622,11 @@ local function parseSession(sess)
                 end
             elseif top and top.name == "SOURCE" then
                 local prefix, rest = line:match("^(%s*FILE%s+)(.*)$")
+                local key, val = t:match("^(%u+)%s+(%S+)")
+                if top.sec and (key == "MODE" or key == "STARTPOS" or key == "LENGTH" or key == "OVERLAP") then
+                    top.sec[key:lower()] = tonumber(val)
+                    top.sec[key:lower() .. "_line"] = i
+                end
                 if prefix then
                     local path, tail = parseQuotedArg(rest)
                     local ref = {
@@ -574,9 +635,16 @@ local function parseSession(sess)
                     }
                     -- Walk out through nested sources (a reversed/section source
                     -- wraps the real one) to see whether this belongs to a take.
+                    -- ref.section is the wrapping SECTION's settings (the same
+                    -- table, so lines after the FILE line still fill it in).
                     local j = #stack
                     while j > 1 and stack[j - 1].name == "SOURCE" do
-                        if stack[j - 1].stype == "SECTION" then ref.in_section = true end
+                        if stack[j - 1].stype == "SECTION" then
+                            if ref.in_section then ref.section_nested = true end
+                            ref.in_section, ref.section = true, stack[j - 1].sec
+                        elseif stack[j - 1].stype ~= top.stype then
+                            ref.section_nested = true      -- some other wrapper
+                        end
                         j = j - 1
                     end
                     if j > 1 and stack[j - 1].name == "ITEM" and take and not take.ref then
@@ -591,10 +659,44 @@ local function parseSession(sess)
         end
     end
 
+    -- Leave out whatever the dropped takes use: their media, subprojects and
+    -- the RS5K instances in their take FX.
+    local discard
+    if #crops > 0 then
+        discard = { drop = {}, set = {}, items = #crops, takes = 0 }
+        local droppedTake = {}
+        for _, plan in ipairs(crops) do
+            for _, rg in ipairs(plan.drop) do discard.drop[#discard.drop + 1] = rg end
+            for li, text in pairs(plan.set) do discard.set[li] = text end
+            for _, tk in ipairs(plan.dropped) do droppedTake[tk] = true end
+            discard.takes = discard.takes + #plan.dropped
+        end
+        local function gone(li)
+            for _, rg in ipairs(discard.drop) do
+                if li >= rg[1] and li <= rg[2] then return true end
+            end
+            return false
+        end
+        local function keep(list, lineOf)
+            local out = {}
+            for _, x in ipairs(list) do
+                if not gone(lineOf(x)) then out[#out + 1] = x end
+            end
+            return out
+        end
+        rs5k = keep(rs5k, function(inst) return inst.vst_line end)
+        rs5k_bad = keep(rs5k_bad, function(bad) return bad.line end)
+        refs = keep(refs, function(ref) return ref.rs5k and ref.rs5k.vst_line or ref.line end)
+        local kept = {}
+        for _, tk in ipairs(takes) do if not droppedTake[tk] then kept[#kept + 1] = tk end end
+        takes = kept
+    end
+
     return {
         lines = lines, eol = eol, trailing = trailing, raw = content,
         record_path = record_path, refs = refs, takes = takes,
         rs5k = rs5k, rs5k_bad = rs5k_bad,
+        discard = discard,    -- nil, or { drop = {{first, last}...}, set = {[line] = text}, items, takes }
     }
 end
 
@@ -752,11 +854,13 @@ local state = {
     merge_gap    = DEFAULT_MERGE_GAP_SEC,
     whole_pct    = DEFAULT_WHOLE_PCT,
     jobs_max     = DEFAULT_PARALLEL_JOBS,
+    cpu_cores    = GetCPUCoreCount(),   -- the slider's top (asked of the system once, then remembered)
     verify       = DEFAULT_VERIFY,
     copy_other   = DEFAULT_COPY_OTHER,
     include_external = DEFAULT_INCLUDE_EXTERNAL,
     float_to_24  = DEFAULT_FLOAT_TO_24,
     drop_channels = DEFAULT_DROP_CHANNELS,
+    discard_inactive = DEFAULT_DISCARD_INACTIVE_TAKES,
     trim_video   = DEFAULT_TRIM_VIDEO,
     reencode_video = DEFAULT_REENCODE_VIDEO,
     scan_cache   = {},      -- float peak scans, reused while the source and its kept parts are unchanged
@@ -785,6 +889,7 @@ local function saveSettings()
     r.SetExtState(EXT_STATE_SECTION, "include_external", state.include_external and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "float_to_24", state.float_to_24 and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "drop_channels", state.drop_channels and "1" or "0", true)
+    r.SetExtState(EXT_STATE_SECTION, "discard_inactive", state.discard_inactive and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "trim_video", state.trim_video and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "reencode_video", state.reencode_video and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "logging",    state.logging and "1" or "0", true)
@@ -799,15 +904,16 @@ local function loadSettings()
         if not r.HasExtState(EXT_STATE_SECTION, key) then return fallback end
         return r.GetExtState(EXT_STATE_SECTION, key) == "1"
     end
-    state.handle_sec = num("handle_sec", DEFAULT_HANDLE_SEC)
+    state.handle_sec = math.max(MIN_HANDLE_SEC, num("handle_sec", DEFAULT_HANDLE_SEC))
     state.merge_gap  = num("merge_gap",  DEFAULT_MERGE_GAP_SEC)
     state.whole_pct  = math.floor(num("whole_pct", DEFAULT_WHOLE_PCT))
-    state.jobs_max   = math.floor(num("jobs_max",  DEFAULT_PARALLEL_JOBS))
+    state.jobs_max  = math.max(1, math.min(state.cpu_cores, math.floor(num("jobs_max",  DEFAULT_PARALLEL_JOBS))))
     state.verify     = bool("verify",     DEFAULT_VERIFY)
     state.copy_other = bool("copy_other", DEFAULT_COPY_OTHER)
     state.include_external = bool("include_external", DEFAULT_INCLUDE_EXTERNAL)
     state.float_to_24 = bool("float_to_24", DEFAULT_FLOAT_TO_24)
     state.drop_channels = bool("drop_channels", DEFAULT_DROP_CHANNELS)
+    state.discard_inactive = bool("discard_inactive", DEFAULT_DISCARD_INACTIVE_TAKES)
     state.trim_video = bool("trim_video", DEFAULT_TRIM_VIDEO)
     state.reencode_video = bool("reencode_video", DEFAULT_REENCODE_VIDEO)
     state.logging   = bool("logging",    ENABLE_DEBUG_LOG)
@@ -912,6 +1018,89 @@ local function pcmFormat(info)
     return "s32le"
 end
 
+--==== Reversed and section sources ====--
+-- A take's source can be a <SOURCE SECTION> wrapping the file. Its MODE (checked
+-- by rendering in REAPER 7):
+--   bit 1 (1) set: the whole file is played; STARTPOS and LENGTH are ignored
+--                  (they are left over from when the item was made).
+--   bit 2 (2) set: played backwards.
+-- So MODE 3 is what REAPER writes for a reversed item (the whole file
+-- backwards), MODE 0 a section of the file [STARTPOS, STARTPOS + LENGTH], and
+-- MODE 2 that section backwards. A section (MODE 0/2) always crossfades its
+-- last OVERLAP seconds into its start, looped or not; a looped take loops
+-- inside the section; a take that isn't looped is silent outside it. The
+-- whole-file modes have no crossfade. The take's SOFFS, stretch marker source
+-- positions and take markers count in section time: from the section's start,
+-- or from its end when it plays backwards.
+
+local function sectionInfo(sec)
+    local mode = sec.mode or 0
+    return mode % 2 == 1, (mode // 2) % 2 == 1, mode
+end
+
+-- Why a section can't be trimmed, or nil if it can.
+local function sectionProblem(sec, dur)
+    local wholeFile, _, mode = sectionInfo(sec)
+    if mode < 0 or mode > 3 or mode ~= math.floor(mode) then
+        return ("a section source has a mode REAPER isn't known to write (%s)"):format(tostring(sec.mode))
+    end
+    if wholeFile then return nil end
+    local S, L = sec.startpos, sec.length
+    if not S or not L or not sec.startpos_line or not sec.length_line then
+        return "a section source has no STARTPOS or LENGTH"
+    end
+    if S < -1e-6 or L <= 0 or S + L > dur + 1e-6 then
+        return ("a section (%.3f s from %.3f s) reaches outside the file"):format(L, S)
+    end
+    return nil
+end
+
+-- How one take of a section source is trimmed. 's', 'e' is the stretch of
+-- section time it plays (takeSourceRange). Returns a plan, or nil and why the
+-- file must be kept whole. The plan holds the file times the take plays
+-- (fs, fe), the stretch the trimmed file must keep (keep_s, keep_e), and how
+-- the session is rewritten:
+--   "file"   (whole-file modes): SOFFS, stretch markers and take markers move
+--            by what's cut from the start, or from the end when reversed.
+--   "full"   (a section the take loops in, or plays into its end crossfade):
+--            the whole section (and around it, the crossfade's length) is
+--            kept; only STARTPOS moves.
+--   "narrow" (any other section): the section shrinks to what the take plays
+--            plus the handles, inside the old section; STARTPOS and LENGTH
+--            change and the take's times move to match.
+local function sectionTakePlan(tk, sec, s, e, dur, sessRel)
+    local eps = 1e-6
+    local wholeFile, reversed = sectionInfo(sec)
+    local lo, hi = 0, dur
+    if not wholeFile then lo, hi = sec.startpos, sec.startpos + sec.length end
+    local L = hi - lo
+    local ov = math.max(0, sec.overlap or 0)
+    local plan = { reversed = reversed, lo = lo, hi = hi }
+    local function full()
+        plan.kind = "full"
+        plan.keep_s, plan.keep_e = math.max(0, lo - ov), math.min(dur, hi + ov)
+        plan.fs, plan.fe = plan.keep_s, plan.keep_e
+        return plan
+    end
+    if s < -eps or e > L + eps then
+        if not tk.loop then
+            s, e = math.max(0, s), math.min(L, e)
+        elseif wholeFile then
+            return nil, ("a looped %s take plays %.3f s past the file's %s (in %s)"):format(
+                reversed and "reversed" or "section", (s < -eps) and -s or (e - L),
+                (s < -eps) and "start" or "end", sessRel)
+        else
+            return full()
+        end
+    end
+    if not wholeFile and e > L - ov - eps then return full() end
+    if e - s <= eps then return nil, "a take plays only outside its section" end
+    if reversed then plan.fs, plan.fe = hi - e, hi - s else plan.fs, plan.fe = lo + s, lo + e end
+    plan.kind = wholeFile and "file" or "narrow"
+    plan.keep_s, plan.keep_e = plan.fs, plan.fe
+    return plan
+end
+
 -- The source spans [s, e] (seconds) the takes using 'm' play, clamped to the
 -- file's 'dur'. Sets m.whole_reason when the file must not be trimmed (any
 -- reference other than a plain take of an 'stype' source, or a looped take
@@ -933,12 +1122,25 @@ local function takeSpans(A, m, dur, stype)
             keepWhole("referenced by a " .. ref.stype .. " source")
         elseif not tk then
             keepWhole("referenced outside an item")
-        elseif ref.in_section then
-            keepWhole("used by a reversed or section source")
+        elseif ref.in_section and (stype ~= "WAVE" or ref.section_nested) then
+            keepWhole(stype ~= "WAVE" and ("used by a reversed or section " .. stype:lower() .. " source")
+                or "inside more than one section (or another wrapping source)")
+        elseif ref.section and sectionProblem(ref.section, dur) then
+            keepWhole(sectionProblem(ref.section, dur))
         elseif not tk.soffs_line then
             keepWhole("a take has no SOFFS line")
         elseif not tk.rate or tk.rate <= 0 then
             keepWhole("a take has an invalid playrate")
+        elseif ref.section then
+            local s, e = takeSourceRange(tk, ref.session.parsed.lines)
+            local plan, why = sectionTakePlan(tk, ref.section, s, e, dur, ref.session.rel)
+            if not plan then
+                keepWhole(why)
+            else
+                tk.sec_plan = plan
+                tk.range_s, tk.range_e = plan.fs, plan.fe
+                spans[#spans + 1] = { plan.keep_s, plan.keep_e }
+            end
         else
             local s, e = takeSourceRange(tk, ref.session.parsed.lines)
             if ref.mode == "relinked" and (s < -0.001 or e > dur + 0.001) and not tk.loop then
@@ -1151,6 +1353,27 @@ local function batQuote(p)  return '"' .. p:gsub("%%", "%%%%") .. '"' end
 local function shQuote(p)   return "'" .. p:gsub("'", "'\\''") .. "'" end
 local function q(p) return WIN and batQuote(p) or shQuote(p) end
 
+-- How much a source's job has to read: the kept parts of an audio file (every
+-- channel; ffmpeg reads them all), or a video's estimated output. Jobs start
+-- biggest first, so a long one doesn't start last and run on alone at the end.
+local function jobWeight(m)
+    if m.kind == "video" then return m.work_bytes or m.size or 0 end
+    local w = 0
+    for _, sg in ipairs(m.segs or {}) do
+        if sg.sf and sg.ef and m.info and m.info.block_align then w = w + (sg.ef - sg.sf) * m.info.block_align end
+    end
+    return (w > 0) and w or (m.size or 0)
+end
+
+-- Sorts jobs (each with .media) biggest first; equal weights keep their order.
+local function sortJobsBiggestFirst(jobs)
+    for i, job in ipairs(jobs) do job.order, job.weight = i, jobWeight(job.media) end
+    table.sort(jobs, function(a, b)
+        if a.weight ~= b.weight then return a.weight > b.weight end
+        return a.order < b.order
+    end)
+end
+
 -- A job runs its commands in order from a script, logging ffmpeg's errors to
 -- job.log. When it ends it writes "ok", or "fail <step> <exit code>", to
 -- job.done. The status is written to a temporary file that is then renamed, so
@@ -1352,6 +1575,7 @@ local function scanFloats(A, floats)
     local jobDir = newJobDir("jrope_compact_scan")
     local jobs = {}
     for i, m in ipairs(todo) do jobs[i] = buildScanJob(A, m, jobDir, i) end
+    sortJobsBiggestFirst(jobs)
     local nextJob, running, finished = 1, {}, 0
     state.phase, state.progress = "Checking float sources for peaks over 0 dBFS...", 0
     while finished < #jobs do
@@ -1678,9 +1902,10 @@ local function analyzeTask()
         include_external = state.include_external,
         float_to_24 = state.float_to_24,
         drop_channels = state.drop_channels,
+        discard_inactive = state.discard_inactive,
         trim_video = state.trim_video,
         reencode_video = state.trim_video and state.reencode_video,
-        handle_sec = math.max(0, state.handle_sec),
+        handle_sec = math.max(MIN_HANDLE_SEC, state.handle_sec),
         merge_gap  = math.max(0, state.merge_gap),
         whole_pct  = state.whole_pct,
         sessions   = {},
@@ -1729,7 +1954,7 @@ local function analyzeTask()
         listed[pathKey(s.path)] = s
     end
     local function addSession(s)
-        local parsed, err = parseSession(s)
+        local parsed, err = parseSession(s, { discard_inactive = A.discard_inactive })
         if not parsed then return false, err end
         s.parsed = parsed
         A.sessions[#A.sessions + 1] = s
@@ -1739,8 +1964,10 @@ local function analyzeTask()
             A.warnings[#A.warnings + 1] = ("Couldn't read an RS5K's sample list in %s (line %d, track \"%s\": %s). " ..
                 "Its samples aren't archived and its paths aren't updated."):format(s.rel, bad.line, bad.track, bad.why)
         end
-        log("[analyze] %s: %d refs, %d takes, RECORD_PATH=%s%s", s.rel, #parsed.refs, #parsed.takes,
-            tostring(parsed.record_path), s.auto and (" (subproject of %s)"):format(s.sub_of) or "")
+        log("[analyze] %s: %d refs, %d takes, RECORD_PATH=%s%s%s", s.rel, #parsed.refs, #parsed.takes,
+            tostring(parsed.record_path), s.auto and (" (subproject of %s)"):format(s.sub_of) or "",
+            parsed.discard and (", %d inactive take(s) in %d item(s) to discard"):format(
+                parsed.discard.takes, parsed.discard.items) or "")
         return true
     end
     for _, s in ipairs(state.sessions) do
@@ -2386,6 +2613,8 @@ local function buildVideoJob(A, m, jobDir, idx, mode)
     local fmt = (extOf(m.path) == "mov") and "mov" or "mp4"
     local codecArgs, enc = videoCodecArgs(A, m)
     job.encoder = enc and enc.codec
+    -- "cpu"/"gpu" when this job re-encodes (limited by VIDEO_ENCODES_AT_ONCE).
+    job.enc_kind = (enc and not check) and (enc.gpu and "gpu" or "cpu") or nil
     m.video_enc = enc
     local maps = "-map 0:v:0 -map 0:a?"
     local cmds = {}
@@ -2658,13 +2887,30 @@ local function shiftFirstNumber(line, key, shift)
     return prefix .. fmtNum(tonumber(num) - shift) .. rest
 end
 
+local function setFirstNumber(line, key, value)
+    local prefix, num, rest = line:match("^(%s*" .. key .. "%s+)(%S+)(.*)$")
+    if not prefix or not tonumber(num) then return line end
+    return prefix .. fmtNum(value) .. rest
+end
+
 -- Produce the rewritten text of one session.
 local function rewriteSession(A, s)
     local p = s.parsed
     local lines = {}
     for i, l in ipairs(p.lines) do lines[i] = l end
     local sessDestDir = dirOf(s.dest)
-    local stats = { remapped = 0, relinked = 0, external = 0, rs5k = 0, renamed = 0, chanmode = 0 }
+    local stats = { remapped = 0, relinked = 0, external = 0, rs5k = 0, renamed = 0, chanmode = 0, sections = 0,
+                    discarded = 0 }
+
+    -- Inactive takes dropped (parseSession planned it; their media is already
+    -- left out, so nothing below writes to these lines). 'false' drops a line.
+    if p.discard then
+        for _, rg in ipairs(p.discard.drop) do
+            for li = rg[1], rg[2] do lines[li] = false end
+        end
+        for li, text in pairs(p.discard.set) do lines[li] = text end
+        stats.discarded = p.discard.takes
+    end
 
     -- A take named after its file's extension ("sound.WAV") follows the new
     -- file's extension ("sound.flac"), also with the number REAPER adds when an
@@ -2745,8 +2991,30 @@ local function rewriteSession(A, s)
             end
             local token = isFlac(m.codec) and "FLAC" or "WAVPACK"
             lines[ref.src_line] = lines[ref.src_line]:gsub("<SOURCE%s+%S+", "<SOURCE " .. token, 1)
-            if tk and seg.sf > 0 then
-                local shift = seg.sf / m.info.srate
+            local shift = (tk and seg.sf > 0) and seg.sf / m.info.srate or 0
+            local sp = tk and tk.sec_plan
+            if sp then
+                -- Reversed or section source (see sectionTakePlan): the take's
+                -- times count from the section's start, or its end if reversed.
+                local sr = m.info.srate
+                local a, b = seg.sf / sr, seg.ef / sr
+                local sec = ref.section
+                if sp.kind == "file" then
+                    shift = sp.reversed and (m.info.frames - seg.ef) / sr or a
+                elseif sp.kind == "full" then
+                    shift = 0
+                    lines[sec.startpos_line] = setFirstNumber(lines[sec.startpos_line], "STARTPOS", sp.lo - a)
+                else
+                    local H = A.handle_sec
+                    local nlo = math.max(sp.lo, sp.fs - H, a)
+                    local nhi = math.min(sp.hi, sp.fe + H, b)
+                    shift = sp.reversed and (sp.hi - nhi) or (nlo - sp.lo)
+                    lines[sec.startpos_line] = setFirstNumber(lines[sec.startpos_line], "STARTPOS", nlo - a)
+                    lines[sec.length_line] = setFirstNumber(lines[sec.length_line], "LENGTH", nhi - nlo)
+                end
+                stats.sections = stats.sections + 1
+            end
+            if tk and shift ~= 0 then
                 lines[tk.soffs_line] = shiftFirstNumber(lines[tk.soffs_line], "SOFFS", shift)
                 for _, li in ipairs(tk.sm_lines)  do lines[li] = shiftSMLine(lines[li], shift) end
                 for _, li in ipairs(tk.tkm_lines) do lines[li] = shiftFirstNumber(lines[li], "TKM", shift) end
@@ -2870,9 +3138,11 @@ local function writeReport(A, R)
     for _, s in ipairs(A.sessions) do
         local st = R.session_stats and R.session_stats[s] or {}
         add("  %s -> %s  (%d takes remapped, %d paths updated, %d outside paths made absolute, %d RS5K(s) updated, " ..
-            "%d take name(s) given the new extension, %d take channel mode(s) renumbered)%s",
+            "%d take name(s) given the new extension, %d take channel mode(s) renumbered, " ..
+            "%d reversed/section take(s) trimmed%s)%s",
             s.rel, s.dest, st.remapped or 0, st.relinked or 0, st.external or 0, st.rs5k or 0, st.renamed or 0,
-            st.chanmode or 0,
+            st.chanmode or 0, st.sections or 0,
+            A.discard_inactive and (", %d inactive take(s) discarded"):format(st.discarded or 0) or "",
             s.auto and ("  ADDED: subproject of " .. s.sub_of) or "")
     end
     section("Subprojects in use (%d) and their renders (.rpp-PROX, copied as-is: %d, %s):",
@@ -3043,7 +3313,8 @@ local function writeReport(A, R)
     put("Destination         : %s", A.dest_root)
     put("Sessions            : %d selected, %d added as subprojects of those, %d not selected",
         selected, #A.sessions - selected, #A.unselected_rpp)
-    put("Handles             : %.3g s", A.handle_sec)
+    put("Handles             : %.3g s%s", A.handle_sec,
+        A.handle_sec <= MIN_HANDLE_SEC and " (the minimum: stretched and resampled takes read a little past their edges)" or "")
     put("Merge gaps under    : %.3g s", A.merge_gap)
     put("Keep whole above    : %d%% of the file", A.whole_pct)
     put("Verify              : %s", A.verify and "on" or "off")
@@ -3053,6 +3324,9 @@ local function writeReport(A, R)
     put("Poly files          : %s", A.drop_channels
         and "each piece drops the channels none of its takes play (when they all pick a mono channel or stereo pair)"
         or "every channel kept")
+    put("Inactive takes      : %s", A.discard_inactive
+        and "discarded - each item keeps only its active take (items that play all takes keep them all)"
+        or "kept")
     put("Video (MP4/MOV)     : %s", not A.trim_video and "copied whole (trimming video is off)"
         or A.reencode_video and ("trimmed and re-encoded (%s quality %d, not lossless)"):format(
             VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
@@ -3379,16 +3653,41 @@ local function compactTask()
         log("[encode] FAILED %s while %s: %s", m.path, STAGE_LABEL[stage] or stage, reason)
     end
 
-    local nextJob, running, finished, doneBytes = 1, {}, 0, 0
+    -- Jobs wait in 'pending', biggest first. The next to start is the first one
+    -- there that fits: a video re-encode waits while VIDEO_ENCODES_AT_ONCE of its
+    -- kind (CPU or GPU) are running, and the jobs behind it go ahead meanwhile.
+    sortJobsBiggestFirst(jobs)
+    local pending = {}
+    for i, job in ipairs(jobs) do pending[i] = job end
+    local function queue(job)
+        job.weight = jobWeight(job.media)
+        local at = #pending + 1
+        for i, other in ipairs(pending) do
+            if job.weight > other.weight then at = i; break end
+        end
+        table.insert(pending, at, job)
+    end
+    local encoding = { cpu = 0, gpu = 0 }
+    local function takeNext()
+        for i, job in ipairs(pending) do
+            local kind = job.enc_kind
+            if not kind or encoding[kind] < VIDEO_ENCODES_AT_ONCE[kind] then return table.remove(pending, i) end
+        end
+    end
+
+    local running, finished, doneBytes = {}, 0, 0
     local t0 = r.time_precise()
     state.phase = "Converting audio and video..."
     while finished < #jobs do
-        while not state.cancel and #running < math.max(1, state.jobs_max) and nextJob <= #jobs do
-            local job = jobs[nextJob]
-            nextJob = nextJob + 1
+        while not state.cancel and #running < math.max(1, state.jobs_max) do
+            local job = takeNext()
+            if not job then break end
             local launched, err = launchJob(job)
             if launched then
                 running[#running + 1] = job
+                if job.enc_kind then encoding[job.enc_kind] = encoding[job.enc_kind] + 1 end
+                log("[encode] started %s (reads %s)%s", job.media.path, fmtBytes(job.weight or 0),
+                    job.enc_kind and (" - " .. job.enc_kind .. " video encode") or "")
             else
                 fail(job.media, "convert", err, job)
                 finished = finished + 1
@@ -3401,6 +3700,7 @@ local function compactTask()
             local res = jobResult(job)
             if res then
                 table.remove(running, k)
+                if job.enc_kind then encoding[job.enc_kind] = encoding[job.enc_kind] - 1 end
                 local m = job.media
                 local good, reason, stage = checkJob(A, job, res)
                 if good and job.mode == "encode" then
@@ -3424,6 +3724,7 @@ local function compactTask()
                     cleanupJob(job)
                     R.resumed.redone = R.resumed.redone + 1
                     jobs[#jobs + 1] = makeJob(m, "encode")
+                    queue(jobs[#jobs])
                     totalBytes = totalBytes + (m.work_bytes or m.size)
                 else
                     fail(m, stage, reason, job)
@@ -4261,7 +4562,10 @@ local function drawWindow()
         ImGui.SeparatorText(ctx, "Options")
         ImGui.SetNextItemWidth(ctx, 120)
         local rv, val = ImGui.InputDouble(ctx, "Handles (seconds)", state.handle_sec, 0.5, 5, "%.2f")
-        if rv then state.handle_sec = math.max(0, val); saveSettings(); invalidate() end
+        if rv then state.handle_sec = math.max(MIN_HANDLE_SEC, val); saveSettings(); invalidate() end
+        ImGui.SameLine(ctx)
+        ImGui.TextColored(ctx, GREY, ("(at least %.1f s: stretched and resampled takes read a little past their edges)")
+            :format(MIN_HANDLE_SEC))
         ImGui.SetNextItemWidth(ctx, 120)
         rv, val = ImGui.InputDouble(ctx, "Join used regions closer than (seconds)", state.merge_gap, 1, 10, "%.1f")
         if rv then state.merge_gap = math.max(0, val); saveSettings(); invalidate() end
@@ -4269,8 +4573,11 @@ local function drawWindow()
         rv, val = ImGui.SliderInt(ctx, "Keep whole file if trimming keeps at least (%)", state.whole_pct, 50, 100)
         if rv then state.whole_pct = val; saveSettings(); invalidate() end
         ImGui.SetNextItemWidth(ctx, 120)
-        rv, val = ImGui.SliderInt(ctx, "Parallel conversions", state.jobs_max, 1, 6)
+        rv, val = ImGui.SliderInt(ctx, "Parallel conversions", state.jobs_max, 1, math.max(state.cpu_cores, 1))
         if rv then state.jobs_max = val; saveSettings() end
+        ImGui.SameLine(ctx)
+        ImGui.TextColored(ctx, GREY, ("(up to %d CPU cores; 1-2 on a spinning or network drive; " ..
+            "re-encoded video: 1 at a time on the CPU, 2 on a GPU)"):format(state.cpu_cores))
         rv, val = ImGui.Checkbox(ctx, "Verify every output against the original", state.verify)
         if rv then state.verify = val; saveSettings() end
         rv, val = ImGui.Checkbox(ctx, "Copy other files no session uses (docs, photos, video)", state.copy_other)
@@ -4298,6 +4605,13 @@ local function drawWindow()
         ImGui.TextColored(ctx, GREY, state.drop_channels
             and "(each piece of a poly WAV keeps only the channels its takes play, when they all pick a mono channel or stereo pair)"
             or "(off: every channel of a poly WAV is kept)")
+        rv, val = ImGui.Checkbox(ctx, "Discard inactive takes", state.discard_inactive)
+        if rv then state.discard_inactive = val; saveSettings(); invalidate() end
+        ImGui.SameLine(ctx)
+        ImGui.TextColored(ctx, GREY, state.discard_inactive
+            and "(each item keeps only its active take, and media only inactive takes use isn't archived; " ..
+                "items set to play all takes keep them all)"
+            or "(off: every take is kept)")
         rv, val = ImGui.Checkbox(ctx, "Trim MP4/MOV video to the parts the sessions use", state.trim_video)
         if rv then state.trim_video = val; saveSettings(); invalidate() end
         ImGui.Indent(ctx)
