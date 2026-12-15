@@ -5,7 +5,7 @@
  * Repository: github.com/beacomedian/JRope-Scripts
  * Licence: GPL v3
  * REAPER: 7.4
- * Version: 0.5
+ * Version: 0.6
  * Provides:
     [main] . >
  * Link: https://www.jesserope.com
@@ -14,6 +14,13 @@
     # Like "Save As > copy media, convert, trim with handles", but MORE.
  * Changelog:
     # 0.6 - will now discard and trim reversed, warped, pitched, and loop sections. optionally drops unused takes
+    #   - New "Compress audio" and "Trim audio" options. Compress off: WAVs stay WAV in their
+    #     own sample format. Trim off: WAVs are kept whole. Both off: audio is copied unchanged.
+    #   - "Re-encode video" no longer needs "Trim video": on its own it re-encodes each video whole.
+    #   - Manually exclude single files from "Other files" (X) and add single unused audio
+    #     files or renders from "Left out of the archive" (+). 
+    #   - Handles are at least 0.1 s, so resampled and pitch-preserving takes still null.
+    #   - Parallel conversions go up to the CPU's core count; biggest jobs start first.
     # 0.5 - Initial Alpha release for external testing
  * To Do:
     # Optional REAPER-render encoder so ffmpeg isn't required.
@@ -60,8 +67,15 @@ local DEFAULT_COPY_OTHER     = true  -- also copy unreferenced non-audio files (
 local DEFAULT_INCLUDE_EXTERNAL = false -- archive media that lives outside the source folder
                                        -- (off: it stays where it is and the sessions keep
                                        -- pointing at it with an absolute path)
+-- Compress WAV audio losslessly (FLAC, or WavPack for 32-bit). Off: written as
+-- WAV in the source's own sample format.
+local DEFAULT_COMPRESS_AUDIO = true
+-- Trim WAV audio to the parts the sessions use (plus handles). Off: each file is
+-- kept whole. With compressing also off, the audio is copied unchanged.
+local DEFAULT_TRIM_AUDIO     = true
 -- Save 32-bit float audio as 24-bit FLAC when the parts kept never go above 0 dBFS.
--- Not lossless (each sample is rounded to the 24-bit grid, an error below -138 dBFS),
+-- Only when compressing audio.
+-- Not lossless (each sample is rounded to the 24-bit grid, only error below -138 dBFS),
 -- unless the float samples already sit on that grid, which is then detected and kept exact.
 local DEFAULT_FLOAT_TO_24    = false
 -- Poly WAVs: keep only the channels the takes play. A take set to a mono
@@ -70,7 +84,7 @@ local DEFAULT_FLOAT_TO_24    = false
 -- channel mode is renumbered to the same channels in the new file. A piece any
 -- take plays in normal mode (all channels), mono downmix or reverse stereo keeps
 -- every channel; other pieces of the same file still drop theirs.
-local DEFAULT_DROP_CHANNELS  = true
+local DEFAULT_DROP_CHANNELS  = false
 -- In an item with several takes, keep only the active one (like REAPER's "Take:
 -- Crop to active take in items"). Media only an inactive take uses isn't
 -- archived. Items set to play all takes keep them all.
@@ -112,7 +126,7 @@ local DEST_SUFFIX = "_archive"
 -- Rough compressed-to-raw size ratios, used only for the estimate shown before
 -- running. Field recordings with a high noise floor compress less.
 -- flac24 is measured against the float source, which is 4/3 the size of 24-bit.
-local EST_RATIO = { flac = 0.55, wavpack = 0.60, flac24 = 0.55 * 0.75 }
+local EST_RATIO = { flac = 0.55, wavpack = 0.60, flac24 = 0.55 * 0.75, wav = 1 }
 
 -- Files that are never copied to the archive.
 local SKIP_EXTS = { reapeaks = true, ["rpp-bak"] = true, ["rpp-undo"] = true }
@@ -137,13 +151,21 @@ local COMPRESSED_AUDIO_EXTS = { flac = true, wv = true, mp3 = true, ogg = true, 
 
 -- Rows of the plan table, in display order.
 local CODEC_ROWS = {
-    { key = "flac",    label = "WAV audio, 16/24-bit",        out = "FLAC" },
-    { key = "wavpack", label = "WAV audio, 32-bit float/int", out = "WavPack" },
-    { key = "flac24",  label = "WAV audio, 32-bit float, no peaks over 0 dBFS", out = "FLAC 24-bit" },
+    { key = "flac",    label = "WAV audio: 16/24-bit",        out = "FLAC" },
+    { key = "wavpack", label = "WAV audio: 32-bit",           out = "WavPack" },
+    { key = "flac24",  label = "WAV audio: 32-bit, no peaks over 0 dBFS", out = "FLAC 24-bit" },
+    { key = "wav",     label = "WAV audio",                   out = "WAV" },
 }
 
 -- "flac24" is 32-bit float written as 24-bit FLAC (see DEFAULT_FLOAT_TO_24).
-local function isFlac(codec) return codec == "flac" or codec == "flac24" end
+-- "wav" is WAV in the source's own sample format (compressing audio is off).
+-- The output's extension, ffmpeg format, REAPER source type and name for a codec.
+local CODEC_FILE = {
+    flac    = { ext = ".flac", fmt = "flac", source = "FLAC",    name = "FLAC" },
+    flac24  = { ext = ".flac", fmt = "flac", source = "FLAC",    name = "FLAC 24-bit" },
+    wavpack = { ext = ".wv",   fmt = "wv",   source = "WAVPACK", name = "WavPack" },
+    wav     = { ext = ".wav",  fmt = "wav",  source = "WAVE",    name = "WAV" },
+}
 
 -- A float sample that rounds to 24 bits is off by less than one step: 2^-23.
 -- The head/tail check of a 24-bit output allows that much (plus float slack).
@@ -221,11 +243,14 @@ local SEP = WIN and "\\" or "/"
 ----------- FUNCTIONS -----------
 ---------------------------------
 
--- Load my common functions
-local script_path = debug.getinfo(1, "S").source:match([[^@?(.*[\/])[^\/]-$]])
-local parent_path = script_path:match([[^(.*[\/])[^\/]-[\/]$]])
-package.path = parent_path .. "Functions/?.lua;" .. package.path
-require("jrope__Common Functions")
+-- Load my common functions. (In a block: this script is near Lua's limit of
+-- 200 locals in one scope, so the two paths shouldn't take up places.)
+do
+    local script_path = debug.getinfo(1, "S").source:match([[^@?(.*[\/])[^\/]-$]])
+    local parent_path = script_path:match([[^(.*[\/])[^\/]-[\/]$]])
+    package.path = parent_path .. "Functions/?.lua;" .. package.path
+    require("jrope__Common Functions")
+end
 
 local ImGui
 if not HEADLESS then
@@ -859,12 +884,17 @@ local state = {
     verify       = DEFAULT_VERIFY,
     copy_other   = DEFAULT_COPY_OTHER,
     include_external = DEFAULT_INCLUDE_EXTERNAL,
+    compress_audio = DEFAULT_COMPRESS_AUDIO,
+    trim_audio   = DEFAULT_TRIM_AUDIO,
     float_to_24  = DEFAULT_FLOAT_TO_24,
     drop_channels = DEFAULT_DROP_CHANNELS,
     discard_inactive = DEFAULT_DISCARD_INACTIVE_TAKES,
     trim_video   = DEFAULT_TRIM_VIDEO,
     reencode_video = DEFAULT_REENCODE_VIDEO,
     scan_cache   = {},      -- float peak scans, reused while the source and its kept parts are unchanged
+    -- Files picked by hand in Details, by path key; kept while the window is open:
+    --   skip: other files NOT to copy; include: left-out files to copy as they are.
+    manual       = { skip = {}, include = {} },
     logging      = ENABLE_DEBUG_LOG,
     ffmpeg       = "",
 
@@ -888,6 +918,8 @@ local function saveSettings()
     r.SetExtState(EXT_STATE_SECTION, "verify",     state.verify and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "copy_other", state.copy_other and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "include_external", state.include_external and "1" or "0", true)
+    r.SetExtState(EXT_STATE_SECTION, "compress_audio", state.compress_audio and "1" or "0", true)
+    r.SetExtState(EXT_STATE_SECTION, "trim_audio", state.trim_audio and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "float_to_24", state.float_to_24 and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "drop_channels", state.drop_channels and "1" or "0", true)
     r.SetExtState(EXT_STATE_SECTION, "discard_inactive", state.discard_inactive and "1" or "0", true)
@@ -912,6 +944,8 @@ local function loadSettings()
     state.verify     = bool("verify",     DEFAULT_VERIFY)
     state.copy_other = bool("copy_other", DEFAULT_COPY_OTHER)
     state.include_external = bool("include_external", DEFAULT_INCLUDE_EXTERNAL)
+    state.compress_audio = bool("compress_audio", DEFAULT_COMPRESS_AUDIO)
+    state.trim_audio = bool("trim_audio", DEFAULT_TRIM_AUDIO)
     state.float_to_24 = bool("float_to_24", DEFAULT_FLOAT_TO_24)
     state.drop_channels = bool("drop_channels", DEFAULT_DROP_CHANNELS)
     state.discard_inactive = bool("discard_inactive", DEFAULT_DISCARD_INACTIVE_TAKES)
@@ -997,8 +1031,13 @@ local function claimDest(A, p)
 end
 
 -- Pick the encoder for a WAV, or nil (+reason) if it should be copied unchanged.
-local function chooseCodec(info)
-    if info.kind == "int" and info.bits <= 24 and info.channels <= 8 then
+-- compress false: WAV again, in the same sample format.
+local function chooseCodec(info, compress)
+    if compress == false then
+        if (info.kind == "int" and info.bits <= 32) or (info.kind == "float" and info.bits == 32) then
+            return "wav"
+        end
+    elseif info.kind == "int" and info.bits <= 24 and info.channels <= 8 then
         return "flac"
     elseif info.kind == "int" and info.bits <= 32 then
         return "wavpack"   -- 32-bit int, or more channels than FLAC allows
@@ -1203,6 +1242,7 @@ local function planSegments(A, m)
     end
 
     local segs
+    if not A.trim_audio and not m.whole_reason then m.whole_reason = "trimming audio is off" end
     if m.whole_reason or #spans == 0 then
         if not m.whole_reason then m.whole_reason = "no takes play it" end
         segs = wholeSegment()
@@ -1305,11 +1345,11 @@ local function planChannels(A, m)
         end
         widest = math.max(widest, sg.keep and #sg.keep or nch)
     end
-    if m.poly and m.codec ~= "flac24" then
+    if m.poly and m.codec ~= "flac24" and m.codec ~= "wav" then
         local info = {}
         for k, v in pairs(m.info) do info[k] = v end
         info.channels = widest
-        m.codec = chooseCodec(info) or m.codec
+        m.codec = chooseCodec(info, A.compress_audio) or m.codec
     end
 end
 
@@ -1337,7 +1377,7 @@ end
 
 -- Output names, once the codec is final: no suffix when the source becomes a single file.
 local function nameSegments(A, m)
-    local ext = isFlac(m.codec) and ".flac" or ".wv"
+    local ext = CODEC_FILE[m.codec].ext
     local base = destPathFor(A, m.path)
     local dir, stem = dirOf(base), stemOf(base)
     for k, sg in ipairs(m.segs) do
@@ -1350,9 +1390,9 @@ end
 
 --==== Background ffmpeg jobs ====--
 
-local function batQuote(p)  return '"' .. p:gsub("%%", "%%%%") .. '"' end
 local function shQuote(p)   return "'" .. p:gsub("'", "'\\''") .. "'" end
-local function q(p) return WIN and batQuote(p) or shQuote(p) end
+-- A batch file needs a path's percent signs doubled.
+local function q(p) return WIN and ('"' .. p:gsub("%%", "%%%%") .. '"') or shQuote(p) end
 
 -- How much a source's job has to read: the kept parts of an audio file (every
 -- channel; ffmpeg reads them all), or a video's estimated output. Jobs start
@@ -1550,7 +1590,7 @@ local function applyScan(m, peak, depth)
         m.float_note = "saved as 24-bit, lossless: every sample is already on the 24-bit grid"
     else
         m.codec, m.reduced24 = "flac24", true
-        m.float_note = ("saved as 24-bit (peak %.2f dBFS): rounded, error below -138 dBFS"):format(peak)
+        m.float_note = ("saved as 24-bit (peak %.2f dBFS)"):format(peak)
     end
 end
 
@@ -1627,6 +1667,11 @@ end
 -- Analyze reads each file's streams and, for every place a piece could start,
 -- the keyframe at or before it (one short read each, with ffprobe).
 
+-- What the report and window call the processed video.
+local function videoLabel(A)
+    return A.trim_video and "Trimmed video" or "Re-encoded video"
+end
+
 -- How video pieces are made, as recorded in the progress file.
 local function videoCodecKey(A)
     if not A.reencode_video then return "vcopy" end
@@ -1647,6 +1692,7 @@ end
 -- margin, rounded down to 0.1 s. The keyframe at or before each is looked up.
 local function videoProbeTargets(A, m)
     local targets, seen = { 0 }, { [0] = true }
+    if not A.trim_video then return targets end   -- re-encoded whole: no piece starts to look up
     for _, ref in ipairs(m.refs) do
         local tk = ref.take
         if ref.stype == "VIDEO" and tk and tk.soffs_line and tk.rate and tk.rate > 0 and not ref.in_section then
@@ -1789,6 +1835,11 @@ local function planVideo(A, m, P)
     end
     if mustWhole then
         segs = wholeSegment()
+    elseif not A.trim_video then
+        -- Re-encoding without trimming: the whole file, on the same timeline,
+        -- so no take's offset moves.
+        m.whole_reason = "trimming video is off"
+        segs = wholeSegment()
     elseif kept >= dur * (A.whole_pct / 100) then
         local why = ("trimming would keep %.0f%% of the file"):format(100 * kept / dur)
         -- Re-encoding still pays off for a file kept whole; copying it doesn't.
@@ -1893,6 +1944,29 @@ local function planVideos(A, videos)
 end
 
 
+-- Files copied as they are besides the media the sessions use: the other files
+-- in the folder (when copying them is on), less those left out by hand, and the
+-- left-out files (unused audio, unused renders) added by hand. Returns the list
+-- of { path, size, dest, added } and their total size.
+local function extraCopies(A, copyOther)
+    local list, bytes = {}, 0
+    local function add(f, added)
+        list[#list + 1] = { path = f.path, size = f.size, dest = f.dest, added = added }
+        bytes = bytes + f.size
+    end
+    if copyOther then
+        for _, o in ipairs(A.other_files) do
+            if not state.manual.skip[pathKey(o.path)] then add(o, false) end
+        end
+    end
+    for _, group in ipairs({ A.unref_audio, A.unused_prox }) do
+        for _, u in ipairs(group) do
+            if state.manual.include[pathKey(u.path)] then add(u, true) end
+        end
+    end
+    return list, bytes
+end
+
 -- The Analyze task: parse the selected sessions, resolve and classify every
 -- referenced file, plan the segments, and survey the rest of the folder.
 -- Read-only: nothing is written anywhere.
@@ -1901,11 +1975,13 @@ local function analyzeTask()
         src_root   = normPath(state.src_root),
         dest_root  = normPath(state.dest_root),
         include_external = state.include_external,
-        float_to_24 = state.float_to_24,
+        compress_audio = state.compress_audio,
+        trim_audio = state.trim_audio,
+        float_to_24 = state.compress_audio and state.float_to_24,   -- 24-bit FLAC: only when compressing
         drop_channels = state.drop_channels,
         discard_inactive = state.discard_inactive,
         trim_video = state.trim_video,
-        reencode_video = state.trim_video and state.reencode_video,
+        reencode_video = state.reencode_video,   -- on its own: each video re-encoded whole
         handle_sec = math.max(MIN_HANDLE_SEC, state.handle_sec),
         merge_gap  = math.max(0, state.merge_gap),
         whole_pct  = state.whole_pct,
@@ -2073,10 +2149,12 @@ local function analyzeTask()
         elseif m.outside and not A.include_external then
             -- Left where it is; the archived sessions point at it.
             m.kind = "external"
+        elseif anyWave and not anyOther and not A.trim_audio and not A.compress_audio then
+            m.kind = "copy"      -- trimming and compressing audio are off: copied unchanged
         elseif anyWave and not anyOther then
             local info, why = ReadWavInfo(m.path)
             if info then
-                local codec, why2 = chooseCodec(info)
+                local codec, why2 = chooseCodec(info, A.compress_audio)
                 if codec then
                     m.kind, m.info, m.codec = "convert", info, codec
                     converts[#converts + 1] = m
@@ -2086,14 +2164,15 @@ local function analyzeTask()
             else
                 m.kind, m.copy_reason = "copy", why   -- e.g. AIFF via a WAVE source
             end
-        elseif A.trim_video and m.category == "video" and allVideo and VIDEO_TRIM_EXTS[extOf(m.path)] then
-            -- Trimmed if it can be read as video (planned below; else copied).
+        elseif (A.trim_video or A.reencode_video) and m.category == "video" and allVideo
+            and VIDEO_TRIM_EXTS[extOf(m.path)] then
+            -- Trimmed and/or re-encoded if it can be read as video (planned below; else copied).
             m.kind = "video"
             videos[#videos + 1] = m
         else
             m.kind = "copy"
-            if m.category == "video" and A.trim_video then
-                m.copy_reason = not VIDEO_TRIM_EXTS[extOf(m.path)] and "only MP4/MOV video is trimmed"
+            if m.category == "video" and (A.trim_video or A.reencode_video) then
+                m.copy_reason = not VIDEO_TRIM_EXTS[extOf(m.path)] and "only MP4/MOV video is trimmed or re-encoded"
                     or not allVideo and "not used as a video source" or nil
             end
         end
@@ -2174,6 +2253,21 @@ local function analyzeTask()
         state.detail = Basename(m.path)
         coroutine.yield()
     end
+    -- Not compressing: a WAV kept whole with all its channels would be written
+    -- again unchanged, so it is copied as it is instead (every chunk kept).
+    if not A.compress_audio then
+        local keep = {}
+        for _, m in ipairs(converts) do
+            if #m.segs == 1 and m.segs[1].whole and not m.poly then
+                m.kind, m.segs, m.codec, m.info = "copy", nil, nil, nil
+                m.dest = claimDest(A, destPathFor(A, m.path))
+                for _, ref in ipairs(m.refs) do if ref.take then ref.take.seg = nil end end
+            else
+                keep[#keep + 1] = m
+            end
+        end
+        converts = keep
+    end
     -- Optionally save float sources as 24-bit when their kept parts allow it.
     if A.float_to_24 then
         local floats = {}
@@ -2239,6 +2333,10 @@ local function analyzeTask()
         end
     end
     for _, o in ipairs(A.other_files) do o.dest = claimDest(A, destPathFor(A, o.path)) end
+    -- Left-out files get a place too, in case one is added by hand in Details.
+    for _, group in ipairs({ A.unref_audio, A.unused_prox }) do
+        for _, u in ipairs(group) do u.dest = claimDest(A, destPathFor(A, u.path)) end
+    end
 
     -- 6. Totals for the summary, overall and per codec / per kind of copied media.
     t.convert_n, t.segments, t.whole_n = 0, 0, 0
@@ -2331,7 +2429,7 @@ local function analyzeTask()
     state.progress = 1
     state.status = ("Analyzed %d session(s): %s -> ~%s. Review the plan, then Compact.")
         :format(#A.sessions, fmtBytes(t.folder_bytes),
-            fmtBytes(t.archive_est + (state.copy_other and t.other_bytes or 0)))
+            fmtBytes(t.archive_est + select(2, extraCopies(A, state.copy_other))))
     if t.offline_total > 0 then
         state.status = state.status .. ("  OFFLINE MEDIA: %d offline file(s), %d relinked by name, %d not relinked.")
             :format(t.offline_total, #A.relinked_rows, #A.offline_rows)
@@ -2370,6 +2468,10 @@ local function buildJob(A, m, jobDir, idx, mode)
             :format(FLAC_COMPRESSION)
     elseif m.codec == "flac" then
         codecArgs = ("-c:a flac -compression_level %d -f flac"):format(FLAC_COMPRESSION)
+    elseif m.codec == "wav" then
+        -- The source's sample format; RF64 past 4 GB; the BWF chunk when it had one.
+        codecArgs = ("-c:a %s -rf64 auto%s -f wav"):format(info.bits <= 8 and info.kind == "int" and "pcm_u8"
+            or "pcm_" .. fmt, info.time_reference and " -write_bext 1" or "")
     else
         codecArgs = ("-c:a wavpack -compression_level %d -f wv"):format(WAVPACK_COMPRESSION)
     end
@@ -2430,7 +2532,7 @@ local function buildJob(A, m, jobDir, idx, mode)
     end
 
     if verify then
-        local inFmt = isFlac(m.codec) and "flac" or "wv"
+        local inFmt = CODEC_FILE[m.codec].fmt
         local dump = "pcm_" .. fmt
         for _, sg in ipairs(m.segs) do
             local nf = sg.ef - sg.sf
@@ -2990,7 +3092,7 @@ local function rewriteSession(A, s)
                     stats.chanmode = stats.chanmode + 1
                 end
             end
-            local token = isFlac(m.codec) and "FLAC" or "WAVPACK"
+            local token = CODEC_FILE[m.codec].source
             lines[ref.src_line] = lines[ref.src_line]:gsub("<SOURCE%s+%S+", "<SOURCE " .. token, 1)
             local shift = (tk and seg.sf > 0) and seg.sf / m.info.srate or 0
             local sp = tk and tk.sec_plan
@@ -3153,9 +3255,16 @@ local function writeReport(A, R)
         add("      render: %s", sub.prox and (sub.prox.path .. " -> " .. sub.prox.dest)
             or "NONE FOUND - nothing for the parent sessions to play until it is rendered")
     end
-    section("Subproject renders no archived session uses, NOT archived (%d, %s):",
-        #A.unused_prox, fmtBytes(t.unused_prox_bytes))
-    for _, u in ipairs(A.unused_prox) do add("  %s", u.path) end
+    local function notAdded(list)
+        local out, bytes = {}, 0
+        for _, u in ipairs(list) do
+            if not state.manual.include[pathKey(u.path)] then out[#out + 1] = u; bytes = bytes + u.size end
+        end
+        return out, bytes
+    end
+    local proxLeft, proxLeftBytes = notAdded(A.unused_prox)
+    section("Subproject renders no archived session uses, NOT archived (%d, %s):", #proxLeft, fmtBytes(proxLeftBytes))
+    for _, u in ipairs(proxLeft) do add("  %s", u.path) end
     section("Converted sources (%d -> %d files)  original %s, kept audio %s raw, written %s",
         t.convert_n, t.segments, fmtBytes(t.src_bytes), fmtBytes(t.kept_raw), fmtBytes(R.out_bytes or 0))
     for _, m in ipairs(A.media_list) do
@@ -3194,10 +3303,10 @@ local function writeReport(A, R)
         end
     end
     local v = t.video
-    section("Trimmed video (%d -> %d files)  original %s, written %s; %s:", v.src_n, v.out_n,
+    section("%s (%d -> %d files)  original %s, written %s; %s:", videoLabel(A), v.src_n, v.out_n,
         fmtBytes(v.src_bytes), fmtBytes(R.video_out_bytes or 0), A.reencode_video
-        and ("re-encoded (%s quality %d, NOT lossless); the sound is copied"):format(VIDEO_H265 and "HEVC" or "H.264",
-            VIDEO_QUALITY)
+        and ("re-encoded%s (%s quality %d, NOT lossless); the sound is copied"):format(
+            A.trim_video and "" or " whole, not trimmed", VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
         or "copied, not re-encoded: each piece starts on the keyframe before its handle")
     for _, m in ipairs(A.media_list) do
         if m.kind == "video" then
@@ -3268,12 +3377,28 @@ local function writeReport(A, R)
                 o.rs5k and "  (RS5K sample)" or "")
         end
     end
-    section("Unreferenced audio, NOT archived (%d, %s):", #A.unref_audio, fmtBytes(t.unref_bytes))
-    for _, u in ipairs(A.unref_audio) do add("  %s", u.path) end
+    local audioLeft, audioLeftBytes = notAdded(A.unref_audio)
+    section("Unreferenced audio, NOT archived (%d, %s):", #audioLeft, fmtBytes(audioLeftBytes))
+    for _, u in ipairs(audioLeft) do add("  %s", u.path) end
     section("Sessions not selected, NOT archived (%d, %s):", #A.unselected_rpp, fmtBytes(t.unsel_bytes))
     for _, p in ipairs(A.unselected_rpp) do add("  %s", p) end
-    section("Other files %s (%d, %s):", A.copy_other and "copied" or "NOT copied", #A.other_files, fmtBytes(t.other_bytes))
-    for _, o in ipairs(A.other_files) do add("  %s", A.copy_other and (o.path .. " -> " .. o.dest) or o.path) end
+    local extras = extraCopies(A, A.copy_other)
+    local others, added, skipped = {}, {}, {}
+    for _, e in ipairs(extras) do if e.added then added[#added + 1] = e else others[#others + 1] = e end end
+    if A.copy_other then
+        for _, o in ipairs(A.other_files) do
+            if state.manual.skip[pathKey(o.path)] then skipped[#skipped + 1] = o end
+        end
+        section("Other files copied (%d):", #others)
+        for _, o in ipairs(others) do add("  %s -> %s", o.path, o.dest) end
+        section("Other files left out by hand, NOT copied (%d):", #skipped)
+        for _, o in ipairs(skipped) do add("  %s", o.path) end
+    else
+        section("Other files NOT copied (%d, %s):", #A.other_files, fmtBytes(t.other_bytes))
+        for _, o in ipairs(A.other_files) do add("  %s", o.path) end
+    end
+    section("Left-out files added by hand, copied as they are (%d):", #added)
+    for _, o in ipairs(added) do add("  %s -> %s", o.path, o.dest) end
     section("Warnings (%d):", #A.warnings + #(R.errors or {}))
     for _, w in ipairs(A.warnings) do add("  %s", w) end
     for _, e in ipairs(R.errors or {}) do add("  ERROR: %s", e) end
@@ -3291,15 +3416,25 @@ local function writeReport(A, R)
             dests.copy[#dests.copy + 1] = m.dest
         end
     end
-    if A.copy_other then for _, o in ipairs(A.other_files) do dests.other[#dests.other + 1] = o.dest end end
+    dests.added = {}
+    local nAdded, addedBytes = 0, 0
+    for _, e in ipairs((extraCopies(A, A.copy_other))) do
+        if e.added then
+            dests.added[#dests.added + 1] = e.dest
+            nAdded, addedBytes = nAdded + 1, addedBytes + e.size
+        else
+            dests.other[#dests.other + 1] = e.dest
+        end
+    end
     local sizeRows = {
         { "Sessions (.rpp)",          #A.sessions,     t.sess_bytes,  dests.sessions },
         { "Audio, converted",         t.convert_n,     t.src_bytes,   dests.audio },
-        { "Video, trimmed",           t.video.src_n,   t.video.src_bytes, dests.video },
+        { A.trim_video and "Video, trimmed" or "Video, re-encoded", t.video.src_n, t.video.src_bytes, dests.video },
         { "Subproject renders",       t.prox_n,        t.prox_bytes,  dests.prox },
         { "Other media, as-is",       t.copy_n,        t.copy_bytes,  dests.copy },
         { "Other files" .. (A.copy_other and "" or " (not copied)"), #A.other_files, t.other_bytes, dests.other },
     }
+    if nAdded > 0 then sizeRows[#sizeRows + 1] = { "Left out, added by hand", nAdded, addedBytes, dests.added } end
 
     local out = {}
     local function put(fmt, ...) out[#out + 1] = select('#', ...) > 0 and fmt:format(...) or fmt end
@@ -3319,7 +3454,11 @@ local function writeReport(A, R)
     put("Merge gaps under    : %.3g s", A.merge_gap)
     put("Keep whole above    : %d%% of the file", A.whole_pct)
     put("Verify              : %s", A.verify and "on" or "off")
-    put("Float to 24-bit     : %s", A.float_to_24
+    put("Audio (WAV)         : %s", A.compress_audio and A.trim_audio and "trimmed and losslessly compressed"
+        or A.compress_audio and "losslessly compressed whole, not trimmed"
+        or A.trim_audio and "trimmed, kept as WAV in its own sample format (not compressed)"
+        or "copied unchanged (trimming and compressing audio are off)")
+    put("Float to 24-bit     : %s", not A.compress_audio and "off - audio is not compressed" or A.float_to_24
         and "on - 32-bit float that never goes above 0 dBFS is saved as 24-bit FLAC (not lossless)"
         or "off - 32-bit float is saved losslessly as WavPack float")
     put("Poly files          : %s", A.drop_channels
@@ -3328,7 +3467,10 @@ local function writeReport(A, R)
     put("Inactive takes      : %s", A.discard_inactive
         and "discarded - each item keeps only its active take (items that play all takes keep them all)"
         or "kept")
-    put("Video (MP4/MOV)     : %s", not A.trim_video and "copied whole (trimming video is off)"
+    put("Video (MP4/MOV)     : %s", not A.trim_video and not A.reencode_video
+        and "copied whole (trimming and re-encoding video are off)"
+        or not A.trim_video and ("re-encoded whole, not trimmed (%s quality %d, not lossless)"):format(
+            VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
         or A.reencode_video and ("trimmed and re-encoded (%s quality %d, not lossless)"):format(
             VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
         or "trimmed without re-encoding (pieces start on keyframes)")
@@ -3366,9 +3508,15 @@ local function writeReport(A, R)
     sizeLine("Total", bN, bB, aN, aB)
     if bB > 0 then put("  The archive is %d%% of the size before.", math.floor(aB / bB * 100 + 0.5)) end
     put("")
+    local leftBytes = { [A.unref_audio] = 0, [A.unused_prox] = 0 }    -- less the files added by hand
+    for list in pairs(leftBytes) do
+        for _, u in ipairs(list) do
+            if not state.manual.include[pathKey(u.path)] then leftBytes[list] = leftBytes[list] + u.size end
+        end
+    end
     put("Source folder: %s in %d file(s). Left out of the archive: %s of unused audio, %s of unused " ..
         "subproject renders, %s of unselected sessions, %s of peaks and backups.",
-        fmtBytes(t.folder_bytes), t.folder_n, fmtBytes(t.unref_bytes), fmtBytes(t.unused_prox_bytes),
+        fmtBytes(t.folder_bytes), t.folder_n, fmtBytes(leftBytes[A.unref_audio]), fmtBytes(leftBytes[A.unused_prox]),
         fmtBytes(t.unsel_bytes), fmtBytes(t.skip_bytes))
     if not A.include_external and t.ext_left_bytes > 0 then
         put("Not counted above: %s of media outside the source folder, left in place.", fmtBytes(t.ext_left_bytes))
@@ -3526,7 +3674,7 @@ local function stampDates(A, jobDir)
             addCopy(m.path, m.dest)
         end
     end
-    if A.copy_other then for _, o in ipairs(A.other_files) do addCopy(o.path, o.dest) end end
+    for _, o in ipairs((extraCopies(A, A.copy_other))) do addCopy(o.path, o.dest) end
     local present = {}
     for _, it in ipairs(items) do if fileExists(it.dst) then present[#present + 1] = it end end
     if #present == 0 then return { set = 0, failed = {} } end
@@ -3797,11 +3945,9 @@ local function compactTask()
             copyTotal = copyTotal + m.size
         end
     end
-    if A.copy_other then
-        for _, o in ipairs(A.other_files) do
-            copies[#copies + 1] = { src = o.path, dst = o.dest, size = o.size, keep = prev ~= nil }
-            copyTotal = copyTotal + o.size
-        end
+    for _, o in ipairs((extraCopies(A, A.copy_other))) do
+        copies[#copies + 1] = { src = o.path, dst = o.dest, size = o.size, keep = prev ~= nil }
+        copyTotal = copyTotal + o.size
     end
     state.phase, state.progress = "Copying other media...", 0
     local copied = 0
@@ -3846,8 +3992,10 @@ local function compactTask()
     state.progress = 1
     local v = A.totals.video
     local sizes = {}
-    if A.totals.convert_n > 0 or v.src_n == 0 then
+    if A.totals.convert_n > 0 then
         sizes[1] = ("audio %s -> %s"):format(fmtBytes(A.totals.src_bytes), fmtBytes(R.out_bytes))
+    elseif v.src_n == 0 then
+        sizes[1] = "media copied as it is"
     end
     if v.src_n > 0 then sizes[#sizes + 1] = ("video %s -> %s"):format(fmtBytes(v.src_bytes), fmtBytes(R.video_out_bytes)) end
     state.status = ("%s  %d session(s) written, %s. Report: %s")
@@ -4089,12 +4237,18 @@ local function drawPlanTable(A)
     for _, row in ipairs(CODEC_ROWS) do
         local c = t.codec[row.key]
         if c then
-            local how, col = ("trimmed to the parts the sessions use (+%.3g s handles), then %s%s%s")
-                :format(A.handle_sec, row.key == "flac24" and "saved as 24-bit" or "losslessly compressed",
-                    c.whole > 0 and (" - %d kept whole"):format(c.whole) or "",
-                    c.rs5k > 0 and (", %d of them RS5K samples"):format(c.rs5k) or ""), nil
+            local what = row.key == "flac24" and "saved as 24-bit" or row.key == "wav" and "kept as WAV (not compressed)"
+                or "losslessly compressed"
+            local rs5k = c.rs5k > 0 and (", %d of them RS5K samples"):format(c.rs5k) or ""
+            local how, col
+            if A.trim_audio then
+                how = ("trimmed to the parts the sessions use (+%.3g s handles), then %s%s%s"):format(A.handle_sec,
+                    what, c.whole > 0 and (" - %d kept whole"):format(c.whole) or "", rs5k)
+            else
+                how = ("kept whole (trimming audio is off), %s%s"):format(what, rs5k)
+            end
             if row.key == "flac24" then
-                how = how .. ("; %d rounded to 24 bits (error below -138 dBFS, not lossless)%s")
+                how = how .. ("; %d rounded to 24 bits (not technically lossless)%s")
                     :format(c.reduced24, c.exact24 > 0 and
                         ("; %d lossless (the samples already fit 24 bits)"):format(c.exact24) or "")
                 col = c.reduced24 > 0 and ORANGE or nil
@@ -4102,7 +4256,7 @@ local function drawPlanTable(A)
                 how = how .. ("; %d float source(s) kept as float: peaks over 0 dBFS"):format(c.float_over)
             end
             if c.poly > 0 then
-                how = how .. ("; %d poly file(s) keep only the channels their takes play, piece by piece"):format(c.poly)
+                how = how .. ("; %d poly file(s) kept only the channels their takes play"):format(c.poly)
             end
             planRow(row.label,
                 ("%d WAV, %s"):format(c.src_n, fmtBytes(c.src_bytes)),
@@ -4113,13 +4267,16 @@ local function drawPlanTable(A)
     local v = t.video
     if v.src_n > 0 then
         local how = ("trimmed to the parts the sessions use (+%.3g s handles), "):format(A.handle_sec)
-        if A.reencode_video then
+        if not A.trim_video then
+            how = ("re-encoded whole, not trimmed (%s, not lossless; the size can't be estimated)"):format(
+                VIDEO_H265 and "HEVC" or "H.264")
+        elseif A.reencode_video then
             how = how .. ("then re-encoded (%s, not lossless; the size can't be estimated)%s"):format(
                 VIDEO_H265 and "HEVC" or "H.264", v.whole > 0 and (" - %d re-encoded whole"):format(v.whole) or "")
         else
             how = how .. "cut on keyframes without re-encoding"
         end
-        planRow(("Video, %s"):format(table.concat(v.ext_list, "/")),
+        planRow(("Modified Video, %s"):format(table.concat(v.ext_list, "/")),
             ("%d video, %s"):format(v.src_n, fmtBytes(v.src_bytes)),
             ("%d file(s), ~%s"):format(v.out_n, fmtBytes(v.est)),
             how, GREEN, A.reencode_video and ORANGE or nil)
@@ -4153,15 +4310,27 @@ local function drawPlanTable(A)
                 ("%s - archived under _external\\ (counted in the rows above)"):format(t.ext_types))
         else
             planRow("Outside the source folder", what, "left in place",
-                ("%s - not archived; the archived sessions keep pointing at the original files")
+                ("%s - not archived; the archived sessions keep referencing the original files")
                     :format(t.ext_types), ORANGE, ORANGE)
+        end
+    end
+    -- Picked by hand in Details: other files left out, left-out files added.
+    local nSkip, skipBytes, nAdd, addBytes = 0, 0, 0, 0
+    for _, o in ipairs(A.other_files) do
+        if state.manual.skip[pathKey(o.path)] then nSkip, skipBytes = nSkip + 1, skipBytes + o.size end
+    end
+    for _, group in ipairs({ A.unref_audio, A.unused_prox }) do
+        for _, u in ipairs(group) do
+            if state.manual.include[pathKey(u.path)] then nAdd, addBytes = nAdd + 1, addBytes + u.size end
         end
     end
     if #A.other_files > 0 then
         local what = ("%d files, %s"):format(#A.other_files, fmtBytes(t.other_bytes))
         if state.copy_other then
-            planRow("Other files", what, what, "not used by any session (docs, photos...) - copied as-is; " ..
-                "listed under Details")
+            planRow("Other files", what,
+                ("%d files, %s"):format(#A.other_files - nSkip, fmtBytes(t.other_bytes - skipBytes)),
+                "not used by any session (docs, photos...) - copied as-is; listed under Details" ..
+                (nSkip > 0 and ("; %d left out by hand"):format(nSkip) or ""))
         else
             planRow("Other files", what, "not archived", "'Copy other files' is off in Setup", ORANGE, ORANGE)
         end
@@ -4175,17 +4344,22 @@ local function drawPlanTable(A)
             parts[#parts + 1] = ("%d subproject render(s) no session uses"):format(#A.unused_prox)
         end
         if t.skip_n > 0 then parts[#parts + 1] = ("%d peak/backup file(s)"):format(t.skip_n) end
-        local warn = (#A.unref_audio + #A.unselected_rpp + #A.unused_prox) > 0
-        planRow("Left out", ("%d files, %s"):format(nNot,
-                fmtBytes(t.unref_bytes + t.unsel_bytes + t.unused_prox_bytes + t.skip_bytes)),
+        if nAdd > 0 then parts[#parts + 1] = ("less %d added by hand (below)"):format(nAdd) end
+        local warn = (#A.unref_audio + #A.unselected_rpp + #A.unused_prox - nAdd) > 0
+        planRow("Left out", ("%d files, %s"):format(nNot - nAdd,
+                fmtBytes(t.unref_bytes + t.unsel_bytes + t.unused_prox_bytes + t.skip_bytes - addBytes)),
             "not archived", table.concat(parts, ", "), warn and ORANGE or nil, warn and ORANGE or nil)
+    end
+    if nAdd > 0 then
+        local what = ("%d files, %s"):format(nAdd, fmtBytes(addBytes))
+        planRow("Added by hand", what, what, "left-out files added in Details - copied as they are")
     end
     -- Before: the source folder, plus outside media when it is archived too.
     -- Outside media left in place is in neither column.
     local incN, incBytes = 0, 0
     if A.include_external then incN, incBytes = t.ext_n, t.ext_bytes end   -- includes outside renders
     local before = t.folder_bytes + incBytes
-    local after = t.archive_est + (state.copy_other and t.other_bytes or 0)
+    local after = t.archive_est + select(2, extraCopies(A, state.copy_other))
     local saved = before > 0 and (1 - after / before) * 100 or 0
     planRow("Total", ("%d files, %s"):format(t.folder_n + incN, fmtBytes(before)), "~" .. fmtBytes(after),
         ("about %d%% smaller (audio sizes are estimates)%s"):format(math.floor(saved + 0.5),
@@ -4368,8 +4542,7 @@ local function drawAnalysis(A)
                         ImGui.Text(ctx, rel(m.path))
                         ImGui.SameLine(ctx)
                         ImGui.TextColored(ctx, GREY, ("%s %d-bit %dch, %s -> %s"):format(i.kind, i.bits, i.channels,
-                            fmtBytes(m.size), m.codec == "flac" and "FLAC" or m.codec == "flac24" and "FLAC 24-bit"
-                                or "WavPack"))
+                            fmtBytes(m.size), (CODEC_FILE[m.codec] or {}).name or m.codec))
                         if m.float_note then
                             ImGui.TextColored(ctx, m.reduced24 and ORANGE or BLUE, "    " .. m.float_note)
                         end
@@ -4395,8 +4568,8 @@ local function drawAnalysis(A)
             ImGui.TreePop(ctx)
         end
 
-        if t.video.src_n > 0 and ImGui.TreeNode(ctx, ("Trimmed video: %d -> %d file(s)###d_video")
-                :format(t.video.src_n, t.video.out_n)) then
+        if t.video.src_n > 0 and ImGui.TreeNode(ctx, ("%s: %d -> %d file(s)###d_video")
+                :format(videoLabel(A), t.video.src_n, t.video.out_n)) then
             listChild("##d_video", 999, 12, function()
                 for _, m in ipairs(A.media_list) do
                     if m.kind == "video" then
@@ -4431,11 +4604,29 @@ local function drawAnalysis(A)
             ImGui.TreePop(ctx)
         end
 
+        local skip, include = state.manual.skip, state.manual.include
+        local nSkipped = 0
+        for _, o in ipairs(A.other_files) do if skip[pathKey(o.path)] then nSkipped = nSkipped + 1 end end
         if #A.other_files > 0 and ImGui.TreeNode(ctx, ("Other files %s: %d, %s###d_other")
-                :format(state.copy_other and "to be copied" or "(NOT copied)", #A.other_files, fmtBytes(t.other_bytes))) then
+                :format(state.copy_other and "to be copied" or "(NOT copied)", #A.other_files - nSkipped,
+                    fmtBytes(t.other_bytes))) then
+            if state.copy_other then
+                ImGui.TextColored(ctx, GREY, "Click X to leave a file out of the archive, + to copy it again.")
+            end
             listChild("##d_other", #A.other_files, 12, function()
-                for _, o in ipairs(A.other_files) do
-                    ImGui.Text(ctx, rel(o.path))
+                for i, o in ipairs(A.other_files) do
+                    local key = pathKey(o.path)
+                    if state.copy_other then
+                        if ImGui.SmallButton(ctx, (skip[key] and "+" or "X") .. "##o" .. i) then
+                            skip[key] = not skip[key] or nil
+                        end
+                        ImGui.SameLine(ctx)
+                    end
+                    if state.copy_other and skip[key] then
+                        ImGui.TextColored(ctx, GREY, rel(o.path) .. "  (left out by hand)")
+                    else
+                        ImGui.Text(ctx, rel(o.path))
+                    end
                     ImGui.SameLine(ctx)
                     ImGui.TextColored(ctx, GREY, fmtBytes(o.size))
                 end
@@ -4445,16 +4636,27 @@ local function drawAnalysis(A)
 
         local nLeft = #A.unref_audio + #A.unselected_rpp + #A.unused_prox
         if nLeft > 0 and ImGui.TreeNode(ctx, ("Left out of the archive: %d###d_left"):format(nLeft)) then
+            ImGui.TextColored(ctx, GREY, "Click + to copy a file into the archive as it is, X to leave it out again.")
             listChild("##d_left", nLeft, 12, function()
-                for _, u in ipairs(A.unref_audio) do
-                    ImGui.TextColored(ctx, ORANGE, ("audio no session uses: %s  (%s)"):format(rel(u.path), fmtBytes(u.size)))
+                local function row(u, i, what)
+                    local key = pathKey(u.path)
+                    if ImGui.SmallButton(ctx, (include[key] and "X" or "+") .. "##l" .. i) then
+                        include[key] = not include[key] or nil
+                    end
+                    ImGui.SameLine(ctx)
+                    if include[key] then
+                        ImGui.TextColored(ctx, GREEN, ("%s: %s  (%s) - added by hand, copied as it is")
+                            :format(what, rel(u.path), fmtBytes(u.size)))
+                    else
+                        ImGui.TextColored(ctx, ORANGE, ("%s: %s  (%s)"):format(what, rel(u.path), fmtBytes(u.size)))
+                    end
                 end
-                for _, u in ipairs(A.unused_prox) do
-                    ImGui.TextColored(ctx, ORANGE, ("subproject render no session uses: %s  (%s)")
-                        :format(rel(u.path), fmtBytes(u.size)))
-                end
+                for i, u in ipairs(A.unref_audio) do row(u, i, "audio no session uses") end
+                for i, u in ipairs(A.unused_prox) do row(u, #A.unref_audio + i, "subproject render no session uses") end
                 for _, p in ipairs(A.unselected_rpp) do
                     ImGui.TextColored(ctx, ORANGE, "unselected session: " .. rel(p))
+                    ImGui.SameLine(ctx)
+                    ImGui.TextColored(ctx, GREY, "(select it under Sessions to archive it)")
                 end
             end)
             ImGui.TreePop(ctx)
@@ -4561,89 +4763,130 @@ local function drawWindow()
 
         --==== Options ====--
         ImGui.SeparatorText(ctx, "Options")
-        ImGui.SetNextItemWidth(ctx, 120)
-        local rv, val = ImGui.InputDouble(ctx, "Handles (seconds)", state.handle_sec, 0.5, 5, "%.2f")
-        if rv then state.handle_sec = math.max(MIN_HANDLE_SEC, val); saveSettings(); invalidate() end
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, GREY, ("(at least %.1f s: stretched and resampled takes read a little past their edges)")
-            :format(MIN_HANDLE_SEC))
-        ImGui.SetNextItemWidth(ctx, 120)
-        rv, val = ImGui.InputDouble(ctx, "Join used regions closer than (seconds)", state.merge_gap, 1, 10, "%.1f")
-        if rv then state.merge_gap = math.max(0, val); saveSettings(); invalidate() end
-        ImGui.SetNextItemWidth(ctx, 120)
-        rv, val = ImGui.SliderInt(ctx, "Keep whole file if trimming keeps at least (%)", state.whole_pct, 50, 100)
-        if rv then state.whole_pct = val; saveSettings(); invalidate() end
-        ImGui.SetNextItemWidth(ctx, 120)
-        rv, val = ImGui.SliderInt(ctx, "Parallel conversions", state.jobs_max, 1, math.max(state.cpu_cores, 1))
-        if rv then state.jobs_max = val; saveSettings() end
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, GREY, ("(up to %d CPU cores; 1-2 on a spinning or network drive; " ..
-            "re-encoded video: 1 at a time on the CPU, 2 on a GPU)"):format(state.cpu_cores))
-        rv, val = ImGui.Checkbox(ctx, "Verify every output against the original", state.verify)
-        if rv then state.verify = val; saveSettings() end
-        rv, val = ImGui.Checkbox(ctx, "Copy other files no session uses (docs, photos, video)", state.copy_other)
-        if rv then state.copy_other = val; saveSettings() end
-        rv, val = ImGui.Checkbox(ctx, "Include media from outside the source folder", state.include_external)
-        if rv then state.include_external = val; saveSettings(); invalidate() end
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, GREY, state.include_external
-            and "(all referenced media - audio, video, images... - archived under _external)"
-            or "(off: left in place, sessions keep pointing at it)")
-        rv, val = ImGui.Checkbox(ctx, "Save 32-bit float as 24-bit when it never goes above 0 dBFS", state.float_to_24)
-        if rv then state.float_to_24 = val; saveSettings(); invalidate() end
-        ImGui.Indent(ctx)
-        ImGui.PushTextWrapPos(ctx, 0)
-        ImGui.TextColored(ctx, GREY, state.float_to_24
-            and ("Analyze reads every float source to find its peak, only over the parts that are kept. Not " ..
-                "lossless: samples are rounded to 24 bits (an error below -138 dBFS). Float that goes over " ..
-                "0 dBFS stays float; float whose samples already fit 24 bits is saved losslessly.")
-            or "(off: float is saved losslessly as WavPack float)")
-        ImGui.PopTextWrapPos(ctx)
-        ImGui.Unindent(ctx)
-        rv, val = ImGui.Checkbox(ctx, "Drop unused channels in poly files", state.drop_channels)
-        if rv then state.drop_channels = val; saveSettings(); invalidate() end
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, GREY, state.drop_channels
-            and "(each piece of a poly WAV keeps only the channels its takes play, when they all pick a mono channel or stereo pair)"
-            or "(off: every channel of a poly WAV is kept)")
-        rv, val = ImGui.Checkbox(ctx, "Discard inactive takes", state.discard_inactive)
-        if rv then state.discard_inactive = val; saveSettings(); invalidate() end
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, GREY, state.discard_inactive
-            and "(each item keeps only its active take, and media only inactive takes use isn't archived; " ..
-                "items set to play all takes keep them all)"
-            or "(off: every take is kept)")
-        rv, val = ImGui.Checkbox(ctx, "Trim MP4/MOV video to the parts the sessions use", state.trim_video)
-        if rv then state.trim_video = val; saveSettings(); invalidate() end
-        ImGui.Indent(ctx)
-        if not state.trim_video then ImGui.BeginDisabled(ctx) end
-        rv, val = ImGui.Checkbox(ctx, "Also re-encode it (H.264, smaller, not lossless)", state.reencode_video)
-        if rv then state.reencode_video = val; saveSettings(); invalidate() end
-        if not state.trim_video then ImGui.EndDisabled(ctx) end
-        ImGui.PushTextWrapPos(ctx, 0)
-        ImGui.TextColored(ctx, GREY, not state.trim_video and "(off: video is copied whole)"
-            or state.reencode_video and ("Each piece is re-encoded (%s, quality %d) and its sound copied. Worth it " ..
-                "for camera originals, not for video that is already compressed."):format(
-                VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
-            or "The video and its sound are copied, not re-encoded, so nothing is lost: each piece starts on the " ..
-                "keyframe before its handle, so it can hold a few seconds more than the handles.")
-        ImGui.PopTextWrapPos(ctx)
-        ImGui.Unindent(ctx)
-        rv, val = ImGui.Checkbox(ctx, "Log to console", state.logging)
-        if rv then state.logging = val; ENABLE_DEBUG_LOG = val; saveSettings() end
+        -- A heading for each group of options, with the group indented under it.
+        local function optionGroup(title, draw)
+            ImGui.Spacing(ctx)
+            ImGui.TextColored(ctx, BLUE, title)
+            ImGui.Indent(ctx)
+            draw()
+            ImGui.Unindent(ctx)
+        end
+        local rv, val
 
-        ImGui.SetNextItemWidth(ctx, -150)
-        rv, val = ImGui.InputText(ctx, "##ffmpeg", state.ffmpeg)
-        if rv then
-            state.ffmpeg = val
-            r.SetExtState(EXT_STATE_SECTION, FFMPEG_EXT_KEY, val, true)
-        end
-        ImGui.SameLine(ctx)
-        if ImGui.Button(ctx, "Find ffmpeg") then
-            r.DeleteExtState(EXT_STATE_SECTION, FFMPEG_EXT_KEY, true)
-            state.ffmpeg = GetExternalExePath(EXT_STATE_SECTION, FFMPEG_EXT_KEY, "ffmpeg", "Locate ffmpeg") or ""
-        end
-        if state.ffmpeg == "" then ImGui.TextColored(ctx, GREY, "ffmpeg: will be looked up on PATH when compacting.") end
+        optionGroup("Global", function()
+            ImGui.SetNextItemWidth(ctx, 120)
+            rv, val = ImGui.InputDouble(ctx, "Handles (seconds)", state.handle_sec, 0.5, 5, "%.2f")
+            if rv then state.handle_sec = math.max(MIN_HANDLE_SEC, val); saveSettings(); invalidate() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, ("(at least %.1f s: stretched and resampled takes read a little past their edges)")
+                :format(MIN_HANDLE_SEC))
+            ImGui.SetNextItemWidth(ctx, 120)
+            rv, val = ImGui.InputDouble(ctx, "Join used regions closer than (seconds)", state.merge_gap, 1, 10, "%.1f")
+            if rv then state.merge_gap = math.max(0, val); saveSettings(); invalidate() end
+            ImGui.SetNextItemWidth(ctx, 120)
+            rv, val = ImGui.SliderInt(ctx, "Keep whole file if trimming keeps at least (%)", state.whole_pct, 50, 100)
+            if rv then state.whole_pct = val; saveSettings(); invalidate() end
+            ImGui.SetNextItemWidth(ctx, 120)
+            rv, val = ImGui.SliderInt(ctx, "Parallel conversions", state.jobs_max, 1, math.max(state.cpu_cores, 1))
+            if rv then state.jobs_max = val; saveSettings() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, ("(up to %d CPU cores; recommended 1-2 on a spinning or network drive; " ..
+                "re-encoded video: 1 at a time on the CPU, 2 on a GPU)"):format(state.cpu_cores))
+            rv, val = ImGui.Checkbox(ctx, "Verify every output against the original", state.verify)
+            if rv then state.verify = val; saveSettings() end
+            rv, val = ImGui.Checkbox(ctx, "Copy other files in session folder (docs, photos, video)", state.copy_other)
+            if rv then state.copy_other = val; saveSettings() end
+            rv, val = ImGui.Checkbox(ctx, "Include media from outside the source folder", state.include_external)
+            if rv then state.include_external = val; saveSettings(); invalidate() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, state.include_external
+                and "(all referenced media - audio, video, images... - archived under _external)"
+                or "(off: left in place, sessions continue referencing in place)")
+            rv, val = ImGui.Checkbox(ctx, "Discard inactive takes", state.discard_inactive)
+            if rv then state.discard_inactive = val; saveSettings(); invalidate() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, state.discard_inactive
+                and "(each item keeps only its active take, and media only inactive takes use isn't archived; " ..
+                    "items set to play all takes keep them all)"
+                or "(off: every take is kept)")
+            rv, val = ImGui.Checkbox(ctx, "Log to console", state.logging)
+            if rv then state.logging = val; ENABLE_DEBUG_LOG = val; saveSettings() end
+            ImGui.SetNextItemWidth(ctx, -150)
+            rv, val = ImGui.InputText(ctx, "##ffmpeg", state.ffmpeg)
+            if rv then
+                state.ffmpeg = val
+                r.SetExtState(EXT_STATE_SECTION, FFMPEG_EXT_KEY, val, true)
+            end
+            ImGui.SameLine(ctx)
+            if ImGui.Button(ctx, "Find ffmpeg") then
+                r.DeleteExtState(EXT_STATE_SECTION, FFMPEG_EXT_KEY, true)
+                state.ffmpeg = GetExternalExePath(EXT_STATE_SECTION, FFMPEG_EXT_KEY, "ffmpeg", "Locate ffmpeg") or ""
+            end
+            if state.ffmpeg == "" then ImGui.TextColored(ctx, GREY, "ffmpeg: will be looked up on PATH when compacting.") end
+        end)
+
+        optionGroup("Audio", function()
+            rv, val = ImGui.Checkbox(ctx, "Compress audio", state.compress_audio)
+            if rv then state.compress_audio = val; saveSettings(); invalidate() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, state.compress_audio
+                and "(WAV files become lossless FLAC, or WavPack for 32-bit)"
+                or "(off: WAV files stay WAV, in their own sample format)")
+            rv, val = ImGui.Checkbox(ctx, "Trim audio", state.trim_audio)
+            if rv then state.trim_audio = val; saveSettings(); invalidate() end
+            ImGui.SameLine(ctx)
+            ImGui.TextColored(ctx, GREY, state.trim_audio
+                and "(WAV files are cut to the parts the sessions use, plus the handles)"
+                or "(off: WAV files are kept whole)")
+            ImGui.TextColored(ctx, GREY, "Only WAV files are compressed or trimmed. Other audio (FLAC, MP3, AIFF...) " ..
+                "is always copied as it is.")
+            if not state.compress_audio and not state.trim_audio then
+                ImGui.TextColored(ctx, BLUE, "Both off: WAV files are copied unchanged too.")
+            end
+            local noFloat24 = not state.compress_audio
+            if noFloat24 then ImGui.BeginDisabled(ctx) end
+            rv, val = ImGui.Checkbox(ctx, "Save 32-bit float as 24-bit when peaks stay below 0 dBFS", state.float_to_24)
+            if rv then state.float_to_24 = val; saveSettings(); invalidate() end
+            ImGui.Indent(ctx)
+            ImGui.PushTextWrapPos(ctx, 0)
+            ImGui.TextColored(ctx, GREY, state.float_to_24
+                and ("The Analyze process reads the kept pieces of 32-bit sources to measure peaks. 32-bit that goes over 0 dBFS stays 32-bit and losslessly compresses to WavPack. 32-bit whose samples peak blow 0 dBFS are converted to 24-bit flac: not lossless, but inaudible in a null test below a +138 dB boost). ")
+                or "(off: 32-bit float files are compressed losslessly to WavPack)")
+            ImGui.PopTextWrapPos(ctx)
+            ImGui.Unindent(ctx)
+            if noFloat24 then ImGui.EndDisabled(ctx) end
+            local noDrop = not state.compress_audio and not state.trim_audio
+            if noDrop then ImGui.BeginDisabled(ctx) end
+            rv, val = ImGui.Checkbox(ctx, "Drop unused channels in poly files", state.drop_channels)
+            if rv then state.drop_channels = val; saveSettings(); invalidate() end
+            ImGui.Indent(ctx)
+            ImGui.PushTextWrapPos(ctx, 0)
+            ImGui.TextColored(ctx, GREY, state.drop_channels
+                and "(Each piece of a poly WAV keeps only the channels its takes play, when they all pick a mono channel or stereo pair)"
+                or "(off: every channel of a poly WAV is kept)")
+            ImGui.PopTextWrapPos(ctx)
+            ImGui.Unindent(ctx)
+            if noDrop then ImGui.EndDisabled(ctx) end
+        end)
+
+        optionGroup("Video (MP4/MOV)", function()            
+            rv, val = ImGui.Checkbox(ctx, ("Compress video (%s, smaller, not lossless)"):format(VIDEO_H265 and "HEVC" or "H.264"),
+                state.reencode_video)
+            if rv then state.reencode_video = val; saveSettings(); invalidate() end
+            rv, val = ImGui.Checkbox(ctx, "Trim to used pieces", state.trim_video)
+            if rv then state.trim_video = val; saveSettings(); invalidate() end
+            ImGui.Indent(ctx)
+            ImGui.PushTextWrapPos(ctx, 0)
+            ImGui.TextColored(ctx, GREY,
+                not state.trim_video and not state.reencode_video and "(both off: video is copied whole)"
+                or not state.trim_video and ("Each video is re-encoded whole (%s, quality %d) and its audio streams copied; " ..
+                    "Nearly indistinguishable quality. Recommended for camera originals."):format(VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
+                or state.reencode_video and ("Each video is trimmed to used sections, re-encoded (%s, quality %d), and its sound copied. " ..
+                    "Nearly indistinguishable quality. Recommended for long running camera originals."):format(VIDEO_H265 and "HEVC" or "H.264", VIDEO_QUALITY)
+                or "Export uncompressed trims of the video and audio. Not re-encoded so no quality is lost. ")
+            ImGui.PopTextWrapPos(ctx)
+            ImGui.Unindent(ctx)            
+        end)
 
     end -- Setup
 
@@ -4692,7 +4935,7 @@ local function drawWindow()
         else
             local dc = state.dest_check or {}
             ImGui.TextWrapped(ctx, ("Write %d session(s) and about %s into:\n%s\n\nThe source folder is not changed.")
-                :format(#A.sessions, fmtBytes(A.totals.archive_est + (state.copy_other and A.totals.other_bytes or 0)),
+                :format(#A.sessions, fmtBytes(A.totals.archive_est + select(2, extraCopies(A, state.copy_other))),
                     A.dest_root))
             if dc.counts then
                 local c = dc.counts
