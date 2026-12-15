@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="JRope Scripts" commit="8afb9213b059c9ac3f3ede4b3c221edbccd3597a">
+<index version="1" name="JRope Scripts" commit="753f71c5835843bc3cfef9a2043a680f169584c9">
   <category name="Functions">
     <reapack name="jrope__Common Functions.lua" type="script" desc="Jrope Common Functions">
       <metadata>
@@ -616,6 +616,9 @@ v.1.1 JRope Modification
       </metadata>
       <version name="0.5" author="Jesse Rope" time="2026-12-10T02:38:17Z">
         <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/ff6354475673c0577748cc6f2fad20e216c4b76f/Various/jrope_Project%20Archiver.lua</source>
+      </version>
+      <version name="0.6" author="Jesse Rope" time="2026-12-15T02:28:34Z">
+        <source main="main">https://github.com/beacomedian/JRope-Scripts/raw/753f71c5835843bc3cfef9a2043a680f169584c9/Various/jrope_Project%20Archiver.lua</source>
       </version>
     </reapack>
   </category>
